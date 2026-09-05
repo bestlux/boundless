@@ -1211,6 +1211,7 @@ pub(super) struct InputBrokerShutdownSignal {
 #[derive(Clone)]
 pub(super) struct InputBrokerPauseControl {
     pause_tx: tokio::sync::watch::Sender<bool>,
+    pause_ready_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl InputBrokerPauseControl {
@@ -1221,6 +1222,9 @@ impl InputBrokerPauseControl {
     }
 
     fn pause_with(&self, release_local_lock: impl FnOnce()) {
+        if !self.is_paused() {
+            self.pause_ready_tx.send_replace(false);
+        }
         self.pause_tx.send_replace(true);
         // Publish before unlock: an in-flight exchange samples its safety
         // generation before checking pause, so neither side can stale-relock.
@@ -1228,7 +1232,33 @@ impl InputBrokerPauseControl {
     }
 
     pub(super) fn resume(&self) {
+        self.pause_ready_tx.send_replace(false);
         self.pause_tx.send_replace(false);
+    }
+
+    pub(super) fn resume_if_ready(&self) -> bool {
+        if !self.is_pause_ready() {
+            return false;
+        }
+        self.resume();
+        true
+    }
+
+    pub(super) fn is_pause_ready(&self) -> bool {
+        self.is_paused() && *self.pause_ready_tx.borrow()
+    }
+
+    pub(super) async fn wait_for_pause_ready(&self) -> Result<()> {
+        let mut ready_rx = self.pause_ready_tx.subscribe();
+        loop {
+            if !self.is_paused() {
+                bail!("input pause changed before cleanup was confirmed");
+            }
+            if *ready_rx.borrow_and_update() {
+                return Ok(());
+            }
+            ready_rx.changed().await.context("input broker cleanup monitor stopped")?;
+        }
     }
 
     pub(super) fn is_paused(&self) -> bool {
@@ -1294,15 +1324,18 @@ pub(super) fn spawn_input_broker_supervisor(
 ) -> Result<InputBrokerSupervisor> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
+    let (pause_ready_tx, _) = tokio::sync::watch::channel(false);
+    let supervisor_pause_ready_tx = pause_ready_tx.clone();
     let thread = std::thread::Builder::new()
         .name("boundless-input-broker".to_string())
         .spawn(move || {
-            input_broker_supervisor_loop(endpoint, elevated_input_controller, shutdown_rx, pause_rx)
+            input_broker_supervisor_loop(endpoint, elevated_input_controller, shutdown_rx, pause_rx,
+                supervisor_pause_ready_tx)
         })
         .context("spawn input broker supervisor")?;
     Ok(InputBrokerSupervisor {
         shutdown: InputBrokerShutdownSignal { shutdown_tx },
-        pause: InputBrokerPauseControl { pause_tx },
+        pause: InputBrokerPauseControl { pause_tx, pause_ready_tx },
         thread: Some(thread),
     })
 }
@@ -1312,6 +1345,7 @@ fn input_broker_supervisor_loop(
     elevated_input_controller: ElevatedInputController,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     pause_rx: tokio::sync::watch::Receiver<bool>,
+    pause_ready_tx: tokio::sync::watch::Sender<bool>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1335,6 +1369,7 @@ fn input_broker_supervisor_loop(
         // request.
         let mut safety_unlock = SafetyUnlockReconciler::default();
         loop {
+            pause_ready_tx.send_replace(false);
             if inject_batches.local_cleanup_pending()
                 && !*pause_rx.borrow()
                 && !retry_pending_local_cleanup(&mut inject_batches)
@@ -1355,6 +1390,7 @@ fn input_broker_supervisor_loop(
                 &mut safety_unlock,
                 &elevated_input_controller,
                 pause_rx.clone(),
+                &pause_ready_tx,
             )
             .await
             {
@@ -1475,6 +1511,7 @@ async fn run_input_broker_session(
     safety_unlock: &mut SafetyUnlockReconciler,
     elevated_input_controller: &ElevatedInputController,
     mut pause_rx: tokio::sync::watch::Receiver<bool>,
+    pause_ready_tx: &tokio::sync::watch::Sender<bool>,
 ) -> Result<BrokerSessionEnd> {
     let initially_paused = *pause_rx.borrow();
     // Fail closed: never broker interactive input from a non-interactive
@@ -1520,11 +1557,21 @@ async fn run_input_broker_session(
                 bail!("elevated input cleanup remained pending without a service-session broker");
             }
         }
+        if initially_paused
+            && input_capture_is_direct_daemon(&backend_mode)
+            && !inject_batches.local_cleanup_pending()
+            && !inject_batches.input_session_reset_required
+        {
+            // A direct daemon has no tray broker exchange to acknowledge.
+            // Its policy transition still occurs before the UI resumes.
+            pause_ready_tx.send_replace(true);
+        }
         return Ok(BrokerSessionEnd::NotNeeded);
     }
 
     if initially_paused {
-        return run_paused_broker_session(client, inject_batches, &mut pause_rx, &mut shutdown_rx).await;
+        return run_paused_broker_session(client, inject_batches, &mut pause_rx, &mut shutdown_rx,
+            pause_ready_tx).await;
     }
 
     let mut pump =
@@ -1659,6 +1706,12 @@ async fn run_input_broker_session(
     loop_result.map(|_| session_end)
 }
 
+fn input_capture_is_direct_daemon(backend_mode: &str) -> bool {
+    matches!(backend_mode,
+        "hook_raw" | "hook" | "hook_raw_keyboard_hook_degraded"
+        | "hook_escape_detector_unavailable" | "polling" | "noop")
+}
+
 fn should_detach_input_broker_session(
     session_end: BrokerSessionEnd,
     inject_batches: &BrokerInjectBatchState,
@@ -1703,7 +1756,9 @@ async fn run_paused_broker_session(
     inject_batches: &mut BrokerInjectBatchState,
     pause_rx: &mut tokio::sync::watch::Receiver<bool>,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+    pause_ready_tx: &tokio::sync::watch::Sender<bool>,
 ) -> Result<BrokerSessionEnd> {
+    let readiness = BrokerPauseReadinessGuard(pause_ready_tx.clone());
     let attach = tokio::select! {
         result = client.attach_input_broker(InputBrokerAttachRequest {
             broker_version: env!("CARGO_PKG_VERSION").into(),
@@ -1727,11 +1782,15 @@ async fn run_paused_broker_session(
             &attach.broker_token,
             inject_batches,
             apply_injected_input_events,
+            |ready| { pause_ready_tx.send_replace(ready); },
         ),
         clipboard_broker_supervisor_loop(client.clone(), token),
         pause_rx,
         shutdown_rx,
     ).await;
+    // A failed heartbeat revokes Resume before any asynchronous detach can
+    // reset daemon authorization. The guard also covers attach/error exits.
+    drop(readiness);
     if should_detach_input_broker_session(end, inject_batches) {
         let _ = tokio::time::timeout(INPUT_BROKER_CLEANUP_RPC_TIMEOUT,
             client.detach_input_broker(InputBrokerDetachRequest {
@@ -1745,16 +1804,26 @@ async fn run_paused_broker_session(
     result.map(|_| end)
 }
 
-async fn paused_input_exchange_loop<Exchange, ExchangeFuture, Apply>(
+struct BrokerPauseReadinessGuard(tokio::sync::watch::Sender<bool>);
+
+impl Drop for BrokerPauseReadinessGuard {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
+}
+
+async fn paused_input_exchange_loop<Exchange, ExchangeFuture, Apply, Ready>(
     mut exchange: Exchange,
     broker_token: &str,
     inject_batches: &mut BrokerInjectBatchState,
     mut apply_release: Apply,
+    mut publish_ready: Ready,
 ) -> Result<()>
 where
     Exchange: FnMut(InputBrokerExchangeRequest) -> ExchangeFuture,
     ExchangeFuture: std::future::Future<Output = Result<InputBrokerExchangeReply>>,
     Apply: FnMut(&[core_input::InputEvent], &mut InjectedInputState) -> InputSendOutcome,
+    Ready: FnMut(bool),
 {
     let mut first_exchange = true;
     let mut release_state = InjectedInputState::with_windows_input(
@@ -1794,6 +1863,14 @@ where
         if inject_batches.process_local_cleanup_with(&mut cleanup_state, &mut apply_release) {
             inject_batches.process_with(&mut release_state, &mut apply_release);
         }
+        // An empty accepted reply proves the daemon consumed the previous
+        // cleanup receipt. Native cleanup completion alone is insufficient:
+        // a late reset detach or retained release batch could still revoke
+        // the enable command if the UI resumed earlier.
+        publish_ready(reply.inject_batch_id == 0
+            && !inject_batches.local_cleanup_pending()
+            && !inject_batches.backpressure_active()
+            && !inject_batches.input_session_reset_required);
         tokio::time::sleep(CLIPBOARD_BROKER_POLL).await;
     }
 }
@@ -1990,6 +2067,17 @@ async fn input_broker_exchange_loop(
 mod input_broker_tests {
     use super::*;
 
+    #[test]
+    fn standalone_capture_modes_can_resume_without_a_tray_broker_receipt() {
+        for mode in ["hook_raw", "hook", "hook_raw_keyboard_hook_degraded",
+            "hook_escape_detector_unavailable", "polling", "noop"] {
+            assert!(input_capture_is_direct_daemon(mode), "{mode}");
+        }
+        for mode in ["unknown", "", "user_session_broker", "service_session_unsupported"] {
+            assert!(!input_capture_is_direct_daemon(mode), "{mode}");
+        }
+    }
+
     #[tokio::test]
     async fn paused_connection_driver_keeps_clipboard_running_across_reconnects() {
         let (_pause_tx, mut pause_rx) = tokio::sync::watch::channel(true);
@@ -2014,6 +2102,7 @@ mod input_broker_tests {
                     }
                 }, token, &mut batches,
                 |_, _| panic!("idle paused mode must not inject or acquire input"),
+                |_| {},
             );
             // A scheduled clipboard worker runs through the actual connection
             // supervisor; daemon tests separately verify both payload directions.
@@ -2050,7 +2139,7 @@ mod input_broker_tests {
                 }], ..Default::default()
             };
             let error = paused_input_exchange_loop(|_| std::future::ready(Ok(reply.clone())),
-                "token", &mut batches, |_, _| panic!("ordinary input reached paused native backend"))
+                "token", &mut batches, |_, _| panic!("ordinary input reached paused native backend"), |_| {})
                 .await.expect_err("ordinary event rejected");
             assert!(error.to_string().contains("non-release"));
             assert_eq!(batches.acked_batch_id(), 0);
@@ -2085,7 +2174,7 @@ mod input_broker_tests {
             assert_eq!(events, std::slice::from_ref(&up));
             applications.set(applications.get() + 1);
             InputSendOutcome { committed_event_count: events.len(), remaining_events: Vec::new(), error: None }
-        }).await;
+        }, |_| {}).await;
         assert!(result.is_err());
         assert_eq!(applications.get(), 1);
         assert_eq!(batches.acked_batch_id(), 1);
@@ -2112,6 +2201,7 @@ mod input_broker_tests {
         assert_eq!(batches.acked_batch_id(), 0, "cancellation is not complete while its committed Down remains held");
         let exchanges = std::cell::Cell::new(0);
         let releases = std::cell::Cell::new(0);
+        let readiness = std::cell::RefCell::new(Vec::new());
         let result = paused_input_exchange_loop(|request| {
             let count = exchanges.get(); exchanges.set(count + 1);
             if count < 2 {
@@ -2124,7 +2214,12 @@ mod input_broker_tests {
                     inject_authorization_generation: 1, inject_frames: frames, ..Default::default() }))
             } else {
                 assert_eq!(request.acked_inject_batch_id, 8, "only the completed replacement recovery is acknowledged");
-                std::future::ready(Err(anyhow::anyhow!("fixture complete")))
+                std::future::ready(if count == 2 {
+                    assert_eq!(*readiness.borrow(), vec![false, false], "native cleanup alone cannot authorize Resume");
+                    Ok(InputBrokerExchangeReply { accepted: true, ..Default::default() })
+                } else {
+                    Err(anyhow::anyhow!("fixture complete"))
+                })
             }
         }, "token", &mut batches, |events, state| {
             assert_eq!(events, std::slice::from_ref(&up));
@@ -2134,18 +2229,42 @@ mod input_broker_tests {
             } else {
                 observe_injected_input_outcome(events, state, InputSendOutcome { committed_event_count: events.len(), remaining_events: Vec::new(), error: None })
             }
-        }).await;
+        }, |ready| readiness.borrow_mut().push(ready)).await;
         assert!(result.expect_err("bounded fixture").to_string().contains("fixture complete"));
-        assert_eq!(exchanges.get(), 3);
+        assert_eq!(exchanges.get(), 4);
         assert_eq!(releases.get(), 3);
         assert!(!batches.local_cleanup_pending());
+        assert_eq!(*readiness.borrow(), vec![false, false, true]);
+    }
+
+    #[test]
+    fn resume_requires_current_paused_session_readiness() {
+        let control = InputBrokerPauseControl {
+            pause_tx: tokio::sync::watch::channel(false).0,
+            pause_ready_tx: tokio::sync::watch::channel(false).0,
+        };
+        control.pause_with(|| {});
+        assert!(!control.resume_if_ready());
+        control.pause_ready_tx.send_replace(true);
+        control.pause_with(|| {});
+        assert!(control.is_pause_ready(), "repeated Pause cannot discard settled cleanup");
+        let readiness = BrokerPauseReadinessGuard(control.pause_ready_tx.clone());
+        drop(readiness);
+        assert!(!control.resume_if_ready(), "session loss invalidates the pending UI completion");
+        assert!(control.is_paused());
+        control.pause_ready_tx.send_replace(true);
+        assert!(control.resume_if_ready());
+        assert!(!control.is_paused());
+        control.pause_with(|| {});
+        assert!(!control.resume_if_ready(), "a new Pause needs a new cleanup acknowledgement");
     }
 
     #[tokio::test]
     async fn local_pause_interrupts_stalled_exchange_without_waiting_for_ipc() {
         let (pause_tx, mut pause_rx) = tokio::sync::watch::channel(false);
         let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-        let control = InputBrokerPauseControl { pause_tx };
+        let control = InputBrokerPauseControl { pause_tx,
+            pause_ready_tx: tokio::sync::watch::channel(false).0 };
         let blocked_exchange = tokio::spawn(async move {
             supervise_input_exchange(std::future::pending(), &mut pause_rx, &mut shutdown_rx).await.1
         });
@@ -4433,7 +4552,8 @@ mod input_broker_tests {
         });
         let mut supervisor = InputBrokerSupervisor {
             shutdown: InputBrokerShutdownSignal { shutdown_tx },
-            pause: InputBrokerPauseControl { pause_tx: tokio::sync::watch::channel(false).0 },
+            pause: InputBrokerPauseControl { pause_tx: tokio::sync::watch::channel(false).0,
+                pause_ready_tx: tokio::sync::watch::channel(false).0 },
             thread: Some(thread),
         };
 

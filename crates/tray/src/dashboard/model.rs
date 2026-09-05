@@ -418,9 +418,11 @@ impl DashboardApp {
                 self.snapshot
                     .features
                     .insert("share_input".to_string(), enabled);
-                self.input_pause_requested = !enabled;
-                if enabled && let Some(supervisor) = &self._input_broker_supervisor {
-                    supervisor.pause_control().resume();
+                let resumed = !enabled || self._input_broker_supervisor.as_ref()
+                    .is_none_or(|supervisor| supervisor.pause_control().resume_if_ready());
+                self.input_pause_requested = !enabled || !resumed;
+                if !resumed {
+                    self.push_toast("Input cleanup changed before Resume completed. Input remains paused; try Resume again.".to_string(), true);
                 }
             }
             AppMsg::InputSharingFailed(error) => {

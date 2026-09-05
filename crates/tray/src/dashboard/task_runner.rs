@@ -1,5 +1,25 @@
 use super::*;
 
+async fn set_input_sharing_after_pause<Set, SetFuture>(
+    enabled: bool,
+    pause: Option<&InputBrokerPauseControl>,
+    mut set: Set,
+) -> Result<()>
+where
+    Set: FnMut(bool) -> SetFuture,
+    SetFuture: std::future::Future<Output = Result<()>>,
+{
+    if enabled {
+        if let Some(pause) = pause {
+            pause.wait_for_pause_ready().await?;
+        }
+        // Resume grants fresh local consent even after a prior settings
+        // timeout left the stored preference enabled while capture stayed paused.
+        set(false).await?;
+    }
+    set(enabled).await
+}
+
 #[cfg(test)]
 type RecordedCommands = Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
 
@@ -100,14 +120,22 @@ impl DashboardTaskRunner {
         });
     }
 
-    pub(super) fn set_input_sharing(&self, tx: Sender<AppMsg>, endpoint: String, enabled: bool) {
+    pub(super) fn set_input_sharing(&self, tx: Sender<AppMsg>, endpoint: String, enabled: bool,
+        pause: Option<InputBrokerPauseControl>) {
         if self.record("set_input_sharing", serde_json::json!({"enabled": enabled})) {
             return;
         }
         Self::spawn(move || {
             let result = block_on_result(async {
                 tokio::time::timeout(Duration::from_secs(5), async {
-                    set_feature(&endpoint, "share_input".to_string(), enabled).await?;
+                    set_input_sharing_after_pause(enabled, pause.as_ref(), |next| {
+                        let endpoint = &endpoint;
+                        async move {
+                            set_feature(endpoint, "share_input".to_string(), next)
+                                .await
+                                .map(|_| ())
+                        }
+                    }).await?;
                     if !enabled {
                         connect_control_plane(&endpoint)
                             .await?
@@ -117,7 +145,7 @@ impl DashboardTaskRunner {
                     Ok::<(), anyhow::Error>(())
                 })
                 .await
-                .context("Input settings timed out")?
+                .context("Input cleanup or settings timed out; input remains paused")?
             });
             let message = match result {
                 Ok(()) => AppMsg::InputSharingComplete(enabled),
@@ -844,5 +872,56 @@ impl DashboardTaskRunner {
                 let _ = tx.send(AppMsg::ActionFailed(error.to_string()));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod input_sharing_recovery_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resume_waits_for_cleanup_receipt_before_persisting_fresh_consent() {
+        let control = InputBrokerPauseControl {
+            pause_tx: tokio::sync::watch::channel(true).0,
+            pause_ready_tx: tokio::sync::watch::channel(false).0,
+        };
+        let changes = std::cell::RefCell::new(Vec::new());
+        let resume = set_input_sharing_after_pause(true, Some(&control), |enabled| {
+            changes.borrow_mut().push(enabled);
+            std::future::ready(Ok(()))
+        });
+        tokio::pin!(resume);
+        let pending = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(resume.as_mut(), cx).is_pending())
+        }).await;
+        assert!(pending);
+        assert!(changes.borrow().is_empty(), "old broker cleanup must settle before consent changes");
+
+        control.pause_ready_tx.send_replace(true);
+        resume.await.expect("acknowledged cleanup permits settings update");
+        assert_eq!(*changes.borrow(), vec![false, true]);
+        assert!(control.is_paused(), "only the successful UI completion can unpause capture");
+        assert!(control.resume_if_ready());
+    }
+
+    #[tokio::test]
+    async fn failed_enable_preserves_pause_and_retries_an_actual_off_on_transition() {
+        let control = InputBrokerPauseControl {
+            pause_tx: tokio::sync::watch::channel(true).0,
+            pause_ready_tx: tokio::sync::watch::channel(true).0,
+        };
+        let changes = std::cell::RefCell::new(Vec::new());
+        let result = set_input_sharing_after_pause(true, Some(&control), |enabled| {
+            changes.borrow_mut().push(enabled);
+            std::future::ready(if enabled { Err(anyhow::anyhow!("fixture response loss")) } else { Ok(()) })
+        }).await;
+        assert!(result.is_err());
+        assert!(control.is_paused());
+        set_input_sharing_after_pause(true, Some(&control), |enabled| {
+            changes.borrow_mut().push(enabled);
+            std::future::ready(Ok(()))
+        }).await.expect("retry succeeds");
+        assert_eq!(*changes.borrow(), vec![false, true, false, true]);
+        assert!(control.is_paused());
     }
 }

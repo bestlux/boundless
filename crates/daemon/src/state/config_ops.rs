@@ -475,16 +475,32 @@ impl AppState {
             }
             _ => anyhow::bail!("unknown feature '{name}'"),
         }
+        // Keep policy persistence and runtime authorization in the same order
+        // as broker pause/exchange transitions and concurrent feature changes.
+        let _input_transition = if name == "share_input" {
+            Some(self.input_capture_transition.lock().await)
+        } else {
+            None
+        };
         let feature_name = name.clone();
-        self.mutate_config_and_save(|config| {
-            config.features.insert(feature_name, enabled);
-            Ok(((), true))
-        })
-        .await?;
+        let previously_enabled = self
+            .mutate_config_and_save(|config| {
+                let previously_enabled =
+                    config.features.get(&feature_name).copied().unwrap_or(true);
+                config.features.insert(feature_name, enabled);
+                Ok((previously_enabled, true))
+            })
+            .await?;
 
         if name == "share_input" {
             let mut authorization = self.input.control.authorization.write().await;
-            authorization.set_enabled(enabled);
+            authorization.set_enabled(enabled, !previously_enabled && enabled);
+            self.input
+                .inject
+                .pending_inject_frames
+                .write()
+                .await
+                .clear();
             drop(authorization);
             self.notify_input_inject_wake("share_input_toggled");
             self.notify_input_capture_wake("share_input_toggled");

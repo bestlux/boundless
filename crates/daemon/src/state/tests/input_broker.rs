@@ -2817,6 +2817,241 @@ async fn batch_staging_reads_owner_and_generation_from_one_snapshot() {
 }
 
 #[tokio::test]
+async fn explicit_sharing_off_on_recovers_uncertain_input_after_paused_cleanup() {
+    let (state, root) = service_mode_broker_state("boundless-explicit-input-recovery").await;
+    let peer = join_connected_peer(&state).await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(state.claim_input_owner(&peer, false).await.expect("owner"));
+    route_broker_test_events(
+        &state,
+        &peer,
+        1,
+        vec![InputEvent::Key {
+            scan_code: 30,
+            state: KeyState::Down,
+            semantics: core_input::KeySemantics::Physical,
+        }],
+    )
+    .await;
+    let uncertain = state
+        .exchange_input_broker(allowed_client(), &attach.broker_token, Default::default())
+        .await;
+    let old_generation = uncertain.inject_authorization_generation;
+    assert_ne!(uncertain.inject_batch_id, 0);
+    assert!(
+        state
+            .detach_input_broker_with_reset(
+                allowed_client(),
+                &attach.broker_token,
+                &attach.delivery_epoch,
+                0,
+                true
+            )
+            .await
+    );
+    let paused_attach = state
+        .attach_input_broker(allowed_client(), "paused".into(), false)
+        .await;
+    let cleanup = state
+        .exchange_input_broker(
+            allowed_client(),
+            &paused_attach.broker_token,
+            InputBrokerExchangeObservations {
+                input_paused: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(cleanup.inject_frames.len(), 1);
+    assert_eq!(
+        cleanup.inject_frames[0].events,
+        vec![InputEvent::Key {
+            scan_code: 30,
+            state: KeyState::Up,
+            semantics: core_input::KeySemantics::Physical,
+        }]
+    );
+
+    state
+        .set_feature("share_input".into(), false)
+        .await
+        .expect("explicit disable");
+    state
+        .set_feature("share_input".into(), true)
+        .await
+        .expect("explicit enable");
+    assert!(
+        state.input_owner().await.is_none(),
+        "consent must not restore the former owner"
+    );
+    assert_ne!(state.input_authorization_generation().await, old_generation);
+    // A paused heartbeat already in flight at enable must not revoke consent.
+    let still_paused = state
+        .exchange_input_broker(
+            allowed_client(),
+            &paused_attach.broker_token,
+            InputBrokerExchangeObservations {
+                input_paused: true,
+                inject_backpressure: true,
+                held_input_authorization_generation: old_generation,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(!still_paused.held_input_authorized);
+    assert_eq!(still_paused.inject_batch_id, cleanup.inject_batch_id);
+    assert!(matches!(
+        route_broker_test_events(
+            &state,
+            &peer,
+            2,
+            vec![InputEvent::MouseMove { dx: 2, dy: 0 }]
+        )
+        .await,
+        RouteDecision::IgnoredFeatureDisabled
+    ));
+    let resumed = state
+        .exchange_input_broker(
+            allowed_client(),
+            &paused_attach.broker_token,
+            InputBrokerExchangeObservations {
+                inject_backpressure: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(resumed.accepted);
+    assert!(!resumed.held_input_authorized);
+    assert_eq!(
+        resumed.inject_batch_id, cleanup.inject_batch_id,
+        "explicit enable must preserve mandatory cleanup until its receipt"
+    );
+    assert!(matches!(
+        route_broker_test_events(
+            &state,
+            &peer,
+            3,
+            vec![InputEvent::MouseMove { dx: 3, dy: 0 }]
+        )
+        .await,
+        RouteDecision::Applied { .. }
+    ));
+    let recovery_first = state
+        .exchange_input_broker(
+            allowed_client(),
+            &paused_attach.broker_token,
+            Default::default(),
+        )
+        .await;
+    assert_eq!(recovery_first.inject_batch_id, cleanup.inject_batch_id);
+    assert_eq!(state.pending_inject_frame_stats().await.0, 1);
+    let recovered = state
+        .exchange_input_broker(
+            allowed_client(),
+            &paused_attach.broker_token,
+            InputBrokerExchangeObservations {
+                acked_inject_batch_id: cleanup.inject_batch_id,
+                held_input_authorization_generation: old_generation,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(recovered.accepted && !recovered.held_input_authorized);
+    assert_eq!(recovered.inject_frames.len(), 1);
+    assert_eq!(recovered.inject_frames[0].sequence, 3);
+    assert_eq!(
+        recovered.inject_frames[0].events,
+        vec![InputEvent::MouseMove { dx: 3, dy: 0 }]
+    );
+    assert_ne!(recovered.inject_authorization_generation, old_generation);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn reconnect_attach_and_noop_enable_cannot_reauthorize_quarantined_input() {
+    let (state, root) = service_mode_broker_state("boundless-no-implicit-input-recovery").await;
+    let peer = join_connected_peer(&state).await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(state.claim_input_owner(&peer, false).await.expect("owner"));
+    assert!(
+        state
+            .detach_input_broker_with_reset(
+                allowed_client(),
+                &attach.broker_token,
+                &attach.delivery_epoch,
+                0,
+                true
+            )
+            .await
+    );
+    state
+        .request_peer_reconnect_and_reset(&peer)
+        .await
+        .expect("reconnect");
+    state
+        .set_peer_connected(&peer, true)
+        .await
+        .expect("connected");
+    state
+        .set_feature("share_input".into(), true)
+        .await
+        .expect("no-op enable");
+    let attach = state
+        .attach_input_broker(allowed_client(), "replacement".into(), true)
+        .await;
+    assert!(attach.accepted);
+    for paused in [true, false] {
+        assert!(
+            state
+                .exchange_input_broker(
+                    allowed_client(),
+                    &attach.broker_token,
+                    InputBrokerExchangeObservations {
+                        input_paused: paused,
+                        ..Default::default()
+                    }
+                )
+                .await
+                .accepted
+        );
+    }
+    assert!(matches!(
+        route_broker_test_events(
+            &state,
+            &peer,
+            1,
+            vec![InputEvent::MouseMove { dx: 1, dy: 0 }]
+        )
+        .await,
+        RouteDecision::IgnoredNoOwner
+    ));
+    state
+        .set_feature("share_input".into(), false)
+        .await
+        .expect("explicit disable");
+    state
+        .set_feature("share_input".into(), true)
+        .await
+        .expect("explicit enable");
+    assert!(state.input_owner().await.is_none());
+    assert!(matches!(
+        route_broker_test_events(
+            &state,
+            &peer,
+            2,
+            vec![InputEvent::MouseMove { dx: 2, dy: 0 }]
+        )
+        .await,
+        RouteDecision::Applied { .. }
+    ));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn uncertain_delivery_reset_discards_inflight_batch_and_releases_input_session() {
     let (state, root) = service_mode_broker_state("boundless-broker-reset-input-test").await;
     let peer_id = join_connected_peer(&state).await;
