@@ -473,6 +473,45 @@ fn dashboard_product_fixtures_render_offscreen() {
 }
 
 #[test]
+fn administrator_control_is_visible_and_only_reports_cleanup_when_blocked() {
+    use platform_windows::elevated_input::{InputInjectorSignatureTrust, InputInjectorState};
+
+    for (state, fallback_safe, cleanup_required, expect_active, expect_blocked) in [
+        (InputInjectorState::ReadyPendingIdle, true, false, true, false),
+        (InputInjectorState::Active, false, false, true, false),
+        (InputInjectorState::Unavailable, false, true, false, true),
+        (InputInjectorState::Off, true, false, false, false),
+    ] {
+        let mut snapshot = connected_snapshot();
+        snapshot.input_runtime.capture_backend_mode = "user_session_broker".to_string();
+        snapshot.input_runtime.lock_supported = true;
+        let mut harness = DashboardHarness::new(snapshot, Tab::Settings, [1100, 1800]);
+        let (commands, receiver) = std::sync::mpsc::channel();
+        harness.app.elevated_input_controller = Some(ElevatedInputController {
+            inner: std::sync::Arc::new(ElevatedInputControllerInner {
+                commands,
+                status: std::sync::Arc::new(std::sync::Mutex::new(ElevatedInputControllerStatus {
+                    state,
+                    signature_trust: InputInjectorSignatureTrust::UnsignedDogfood,
+                    direct_fallback_safe: fallback_safe,
+                    direct_recovery_cleanup_required: cleanup_required,
+                    ..ElevatedInputControllerStatus::default()
+                })),
+                worker: std::sync::Mutex::new(None),
+                worker_done: std::sync::Mutex::new(None),
+            }),
+        });
+        harness.settle();
+        harness.assert_text("Administrator app control");
+        harness.assert_text("Enable administrator-app control");
+        assert_eq!(harness.text.iter().any(|(text, _)| text.contains("Unsigned dogfood helper active")), expect_active);
+        assert_eq!(harness.text.iter().any(|(text, _)| text.contains("Direct input fallback is blocked")), expect_blocked);
+        assert!(receiver.try_recv().is_err(), "rendering must not request elevation or shutdown");
+        harness.save_if_requested(&format!("administrator_control_{}", platform_windows::elevated_input::state_name(state)));
+    }
+}
+
+#[test]
 fn dashboard_navigation_works_through_real_pointer_input() {
     let mut harness = DashboardHarness::new(connected_snapshot(), Tab::Status, [1100, 800]);
     for (label, expected_tab) in [

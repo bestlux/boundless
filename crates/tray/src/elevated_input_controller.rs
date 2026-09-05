@@ -28,6 +28,12 @@ impl Default for ElevatedInputControllerStatus {
 }
 
 impl ElevatedInputControllerStatus {
+    fn cleanup_blocks_input(&self) -> bool {
+        self.direct_recovery_cleanup_required
+            || (!self.direct_fallback_safe
+                && self.state != platform_windows::elevated_input::InputInjectorState::Active)
+    }
+
     fn telemetry_fields(&self) -> (&'static str, &'static str, &'static str) {
         (
             platform_windows::elevated_input::state_name(self.state),
@@ -438,10 +444,11 @@ fn elevated_input_controller_worker(
                     let _ = reply.send(ElevatedInputApplyResult::NotActive);
                     continue;
                 }
-                let apply = runtime.block_on(tokio::time::timeout(
+                let apply = run_elevated_input_operation(
+                    &runtime,
                     ELEVATED_INPUT_APPLY_TIMEOUT,
                     active.apply(&events, destination_num_lock_on),
-                ));
+                );
                 match apply {
                     Ok(Ok(outcome)) => {
                         update_elevated_input_status(&status, |status| {
@@ -478,10 +485,11 @@ fn elevated_input_controller_worker(
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(active) = client.as_mut() {
-                    let heartbeat = runtime.block_on(tokio::time::timeout(
+                    let heartbeat = run_elevated_input_operation(
+                        &runtime,
                         ELEVATED_INPUT_CONTROL_TIMEOUT,
                         active.heartbeat(),
-                    ));
+                    );
                     if !matches!(heartbeat, Ok(Ok(()))) {
                         update_elevated_input_status(&status, |status| {
                             status.state = platform_windows::elevated_input::InputInjectorState::Unavailable;
@@ -498,6 +506,16 @@ fn elevated_input_controller_worker(
             }
         }
     }
+}
+
+fn run_elevated_input_operation<F: std::future::Future>(
+    runtime: &tokio::runtime::Runtime,
+    timeout: std::time::Duration,
+    operation: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    // This worker is an ordinary OS thread. Construct the timer only after
+    // entering its runtime, including idle heartbeats and shutdown requests.
+    runtime.block_on(async { tokio::time::timeout(timeout, operation).await })
 }
 
 fn stop_elevated_input_client(
@@ -529,10 +547,11 @@ fn stop_elevated_input_client(
     update_elevated_input_status(status, |status| {
         status.state = platform_windows::elevated_input::InputInjectorState::Stopping;
     });
-    let stopped = runtime.block_on(tokio::time::timeout(
+    let stopped = run_elevated_input_operation(
+        runtime,
         ELEVATED_INPUT_CONTROL_TIMEOUT,
         active.release_and_shutdown(),
-    ));
+    );
     match stopped {
         Ok(Ok(stopped_status)) => {
             update_elevated_input_status(status, |status| {
@@ -631,6 +650,38 @@ fn classify_injector_launch_error(
 #[cfg(test)]
 mod elevated_input_controller_tests {
     use super::*;
+
+    #[test]
+    fn helper_operations_run_and_expire_on_the_controller_thread() {
+        std::thread::spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("controller runtime");
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            // Both idle heartbeats and active operations originate on this
+            // ordinary OS thread, outside any entered Tokio runtime.
+            for expected in [1, 2, 3] {
+                let completed = run_elevated_input_operation(
+                    &runtime,
+                    std::time::Duration::from_secs(1),
+                    async move {
+                        tokio::task::yield_now().await;
+                        expected
+                    },
+                );
+                assert_eq!(completed.expect("helper operation completes"), expected);
+            }
+            assert!(run_elevated_input_operation(
+                &runtime,
+                std::time::Duration::from_millis(10),
+                std::future::pending::<()>(),
+            ).is_err());
+            assert!(tokio::runtime::Handle::try_current().is_err());
+        })
+        .join()
+        .expect("controller thread must remain alive");
+    }
 
     #[test]
     fn controller_starts_off_without_requesting_elevation() {

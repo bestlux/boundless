@@ -214,6 +214,15 @@ administrator-app control. It remains an experimental dogfood capability until
 the installed MSI, UAC, elevated Terminal/IDE, crash cleanup, and two-PC checks
 are recorded.
 
+The elevated controller owns a dedicated OS thread and a current-thread Tokio
+runtime. Heartbeat, apply, and shutdown deadlines must be constructed inside
+that runtime. Constructing a Tokio timer before `block_on` enters the runtime
+panics on the first idle heartbeat and leaves a stale ready status after the
+helper lease expires. The OS-thread regression covers completed operations and
+deadline expiry without an already-entered runtime. An active elevated lane
+intentionally disables direct fallback; the dashboard reports a blocked state
+only when cleanup prevents input, not while elevated input is healthy.
+
 Clipboard (service mode with broker attached):
 
 1. The daemon clipboard runtime does not touch the session-0 clipboard. It

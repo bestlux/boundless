@@ -463,7 +463,7 @@ impl DashboardApp {
             ui.add_space(4.0);
             let handoff = self.snapshot.input_handoff_config.clone();
             let runtime = self.snapshot.input_runtime.clone();
-            ui.collapsing("Input details and administrator apps", |ui| {
+            ui.collapsing("Input details", |ui| {
             ui.label(
                 egui::RichText::new(format!(
                     "Capture: {}  |  Backend: {}  |  Queue: {}/{}",
@@ -538,6 +538,14 @@ impl DashboardApp {
                     .italics(),
                 );
             }
+            if !runtime.lock_supported {
+                ui.label(
+                    egui::RichText::new("Input locking is unavailable until the input broker attaches")
+                        .weak()
+                        .italics(),
+                );
+            }
+            });
             let elevated_status = self
                 .elevated_input_controller
                 .as_ref()
@@ -581,7 +589,10 @@ impl DashboardApp {
                     .weak()
                     .size(12.0),
                 );
-                if elevated_status.signature_trust
+                if matches!(elevated_status.state,
+                    platform_windows::elevated_input::InputInjectorState::ReadyPendingIdle
+                        | platform_windows::elevated_input::InputInjectorState::Active)
+                    && elevated_status.signature_trust
                     == platform_windows::elevated_input::InputInjectorSignatureTrust::UnsignedDogfood
                 {
                     ui.label(
@@ -647,7 +658,7 @@ impl DashboardApp {
                         }
                     }
                 });
-                if !elevated_status.direct_fallback_safe {
+                if elevated_status.cleanup_blocks_input() {
                     ui.label(
                         egui::RichText::new(
                             "Direct input fallback is blocked until elevated cleanup is confirmed. Quit and relaunch Boundless if this state persists.",
@@ -655,14 +666,6 @@ impl DashboardApp {
                         .color(egui::Color32::LIGHT_RED),
                     );
                 }
-            });
-            if !runtime.lock_supported {
-                ui.label(
-                    egui::RichText::new("Input locking is unavailable on this platform")
-                        .weak()
-                        .italics(),
-                );
-            }
             });
             ui.collapsing("Pointer behavior", |ui| {
             let mut block_screen_corners = handoff.block_screen_corners;
@@ -746,10 +749,11 @@ impl DashboardApp {
             // ── Peer Availability ─────────────────────────────────────
             ui.add_space(8.0);
             });
-            ui.collapsing("Keep PCs awake", |ui| {
+            egui::CollapsingHeader::new("Keep PCs awake").default_open(true).show(ui, |ui| {
             ui.add_space(4.0);
             let anti_idle_config = self.snapshot.anti_idle_config.clone();
             let anti_idle_status = self.snapshot.anti_idle_status.clone();
+            ui.label("Recent keyboard or mouse activity keeps connected PCs awake. New setups also keep displays on while plugged in; existing settings are preserved.");
             let anti_idle_status_text = if !anti_idle_status.supported {
                 "Unsupported on this platform"
             } else if anti_idle_status.active {
