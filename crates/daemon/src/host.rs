@@ -62,7 +62,8 @@ async fn prepare_loaded_state_with_options(
 ) -> Result<DaemonRuntime> {
     apply_overrides(&state, overrides).await?;
     input::apply_startup_mode(&state, options.input_runtime_mode).await;
-    let _ = state.reconcile_anti_idle_runtime().await;
+    let anti_idle = state.reconcile_anti_idle_runtime().await;
+    state.publish_anti_idle_runtime(anti_idle).await;
 
     let snapshot = state.snapshot().await;
     let configured_api_transport = snapshot.api_transport;

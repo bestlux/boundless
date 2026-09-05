@@ -201,6 +201,14 @@ the next retry deadline. Requeueing that frame before its deadline does not
 notify another immediate drain. New input and ownership revocation still wake
 the task independently, allowing stale work to be cancelled during backoff.
 
+Local broker protocol revision 8 adds `observed_local_activity`: a boolean from
+the local hook event batch before capture forwarding filters out local keys.
+After verifying the attached process and broker token, the daemon uses this
+metadata to renew anti-idle activity without receiving local key content or
+granting capture authority. Paused exchanges and incoming-injection reports do
+not renew local activity. Remote anti-idle pulses remain leased and never
+become fresh outbound local activity, so they cannot sustain one another.
+
 The BND-NEXT-44 candidate changes step 3 only when the user explicitly enables
 administrator-app control. It remains an experimental dogfood capability until
 the installed MSI, UAC, elevated Terminal/IDE, crash cleanup, and two-PC checks

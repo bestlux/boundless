@@ -843,6 +843,7 @@ impl ControlPlaneService for ControlPlaneApi {
                 verified_client,
                 broker_token: request.broker_token,
                 captured_events,
+                observed_local_activity: request.observed_local_activity,
                 cursor: request
                     .cursor_valid
                     .then_some((request.cursor_x, request.cursor_y)),

@@ -52,6 +52,7 @@ struct BrokerCaptureForwardingGate {
 struct BrokerCaptureBatch {
     captured_events: Vec<core_input::InputEvent>,
     handoff_probe: Option<(i32, i32)>,
+    observed_local_activity: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1095,10 +1096,16 @@ impl BrokerCaptureForwardingGate {
         lock_active: bool,
         safety_allows_forwarding: bool,
     ) -> BrokerCaptureBatch {
+        // Preserve only activity metadata from the local hook pump when local
+        // keys are withheld from the remote capture stream.
+        let observed_local_activity = !observed_events.is_empty();
         if !safety_allows_forwarding {
             self.daemon_authorized = false;
             self.staged_events.clear();
-            return BrokerCaptureBatch::default();
+            return BrokerCaptureBatch {
+                observed_local_activity,
+                ..Default::default()
+            };
         }
 
         if !lock_active {
@@ -1118,6 +1125,7 @@ impl BrokerCaptureForwardingGate {
             return BrokerCaptureBatch {
                 captured_events: Vec::new(),
                 handoff_probe: (dx != 0 || dy != 0).then_some((dx, dy)),
+                observed_local_activity,
             };
         }
 
@@ -1131,12 +1139,16 @@ impl BrokerCaptureForwardingGate {
             .saturating_add((observed_count.saturating_sub(accepted)) as u64);
 
         if !self.daemon_authorized {
-            return BrokerCaptureBatch::default();
+            return BrokerCaptureBatch {
+                observed_local_activity,
+                ..Default::default()
+            };
         }
 
         BrokerCaptureBatch {
             captured_events: std::mem::take(&mut self.staged_events),
             handoff_probe: None,
+            observed_local_activity,
         }
     }
 
@@ -1841,6 +1853,7 @@ async fn input_broker_exchange_loop(
             .exchange_input_broker(InputBrokerExchangeRequest {
                 broker_token: broker_token.to_string(),
                 captured_events: broker_events_from_input_events(&captured),
+                observed_local_activity: capture_batch.observed_local_activity,
                 cursor_valid: cursor.is_some(),
                 cursor_x: cursor.map(|(x, _)| x).unwrap_or_default(),
                 cursor_y: cursor.map(|(_, y)| y).unwrap_or_default(),
@@ -1989,6 +2002,7 @@ mod input_broker_tests {
                 |request| {
                     assert_eq!(request.broker_token, token);
                     assert!(request.input_paused);
+                    assert!(!request.observed_local_activity);
                     assert!(request.captured_events.is_empty());
                     assert!(!request.cursor_valid && !request.bounds_valid && !request.lock_active);
                     assert_eq!((request.handoff_probe_dx, request.handoff_probe_dy), (0, 0));
@@ -3737,6 +3751,28 @@ mod input_broker_tests {
         ]);
 
         assert_eq!(state.report_counts(), (1, 1, 1));
+    }
+
+    #[test]
+    fn local_typing_reports_activity_without_forwarding_keys_or_creating_a_probe() {
+        let mut gate = BrokerCaptureForwardingGate::default();
+        let batch = gate.prepare_batch(
+            vec![core_input::InputEvent::Key {
+                scan_code: 30,
+                state: core_input::KeyState::Down,
+                semantics: core_input::KeySemantics::Physical,
+            }],
+            false,
+            true,
+        );
+        assert!(batch.observed_local_activity);
+        assert!(batch.captured_events.is_empty());
+        assert!(batch.handoff_probe.is_none());
+
+        // An idle exchange must not renew activity from a previous batch.
+        let idle = gate.prepare_batch(Vec::new(), false, true);
+        assert!(!idle.observed_local_activity);
+        assert!(idle.captured_events.is_empty());
     }
 
     #[test]

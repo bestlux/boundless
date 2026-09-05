@@ -155,6 +155,21 @@ Press Ctrl twice on the local keyboard to return control. Home also offers Pause
 & $BoundlessCtl layout preview
 ```
 
+## Keeping Peers Awake
+
+New configurations keep the system and display awake on AC power while there is recent keyboard or mouse activity on a participating PC. Activity expires after five minutes by default; connected peers receive a pulse every 30 seconds with a 90-second lease. A connection alone does not keep the PCs awake indefinitely. Normal local typing renews activity without sending those keys to another PC. Paused input and reports of injected remote frames do not create new local activity.
+
+Existing saved choices are preserved, including the former `keep_display_on=false` default. To adopt the display-on policy on each PC:
+
+```powershell
+& $BoundlessCtl anti-idle show
+& $BoundlessCtl anti-idle set --enabled --window-minutes 5 --keep-display-on
+```
+
+This command keeps the default battery safeguard; use `--allow-on-battery` only if you also want the policy on battery. A recipient's disabled anti-idle or display setting takes precedence over a peer's request. New daemon and tray binaries must be installed together because broker protocol revision 8 includes local activity metadata.
+
+Check `anti-idle show` on the receiving PC while moving or typing on the other PC. `active=true display_required=true` means the power worker successfully requested both Windows assertions. A dark screen alone does not prove the PC slept. If the laptop actually suspends, preserve Windows power events and Boundless transport events before attributing the cause. Windows power assertions do not unlock the PC or override an explicit Sleep action or lid-close policy. See [Microsoft's execution-state contract](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate).
+
 ## Clipboard And File Transfer
 
 Symptoms:

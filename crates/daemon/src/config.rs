@@ -243,7 +243,7 @@ fn default_allow_on_battery() -> bool {
 }
 
 fn default_keep_display_on() -> bool {
-    false
+    true
 }
 
 fn default_pulse_interval_secs() -> u32 {
@@ -721,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn anti_idle_defaults_match_balanced_policy() {
+    fn anti_idle_defaults_keep_active_peers_and_displays_awake_on_ac() {
         let config = RuntimeConfig::default();
 
         assert!(config.anti_idle.enabled);
@@ -730,11 +730,56 @@ mod tests {
             default_recent_activity_window_secs()
         );
         assert!(!config.anti_idle.allow_on_battery);
-        assert!(!config.anti_idle.keep_display_on);
+        assert!(config.anti_idle.keep_display_on);
         assert_eq!(
             config.anti_idle.pulse_interval_secs,
             default_pulse_interval_secs()
         );
+    }
+
+    #[test]
+    fn anti_idle_new_display_default_preserves_existing_opt_outs() {
+        let root = std::env::temp_dir().join(format!(
+            "boundless-anti-idle-default-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("create root");
+        for version in ["4", "7"] {
+            let path = root.join(format!("config-{version}.json"));
+            let config = RuntimeConfig {
+                config_version: version.to_string(),
+                anti_idle: AntiIdleConfig {
+                    enabled: false,
+                    keep_display_on: false,
+                    ..AntiIdleConfig::default()
+                },
+                ..RuntimeConfig::default()
+            };
+            let payload = serde_json::to_string_pretty(&config).expect("serialize");
+            std::fs::write(&path, &payload).expect("write existing config");
+            let loaded = load_or_create_config_at(&path).expect("load existing config");
+            assert_eq!(loaded.anti_idle, config.anti_idle);
+            if version == "7" {
+                assert_eq!(
+                    std::fs::read_to_string(&path).expect("read config"),
+                    payload
+                );
+            }
+        }
+        let path = root.join("missing-display-choice.json");
+        let mut value = serde_json::to_value(RuntimeConfig::default()).expect("serialize");
+        value["anti_idle"]
+            .as_object_mut()
+            .expect("anti-idle config")
+            .remove("keep_display_on");
+        std::fs::write(&path, serde_json::to_vec(&value).expect("serialize")).expect("write");
+        assert!(
+            load_or_create_config_at(&path)
+                .expect("load missing choice")
+                .anti_idle
+                .keep_display_on
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

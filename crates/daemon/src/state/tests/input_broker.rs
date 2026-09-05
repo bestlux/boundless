@@ -49,6 +49,124 @@ async fn route_broker_test_events(
 }
 
 #[tokio::test]
+async fn broker_local_activity_renews_anti_idle_without_forwarding_or_injection_feedback() {
+    let (state, root) = service_mode_broker_state("boundless-broker-local-activity").await;
+    state
+        .set_anti_idle_config_values(true, 300, true, true)
+        .await
+        .expect("anti-idle config");
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(attach.accepted);
+    assert!(state.anti_idle_outbound_pulse().await.is_none());
+
+    let rejected = state
+        .exchange_input_broker(
+            verified_client(OTHER_USER_SID, 2),
+            &attach.broker_token,
+            InputBrokerExchangeObservations {
+                observed_local_activity: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(!rejected.accepted);
+    assert!(
+        state
+            .anti_idle
+            .last_real_local_input_at
+            .read()
+            .await
+            .is_none()
+    );
+
+    for observations in [
+        InputBrokerExchangeObservations {
+            input_paused: true,
+            observed_local_activity: true,
+            ..Default::default()
+        },
+        InputBrokerExchangeObservations {
+            injected_frame_count: 3,
+            ..Default::default()
+        },
+    ] {
+        let reply = state
+            .exchange_input_broker(allowed_client(), &attach.broker_token, observations)
+            .await;
+        assert!(reply.accepted);
+        assert!(
+            state
+                .anti_idle
+                .last_real_local_input_at
+                .read()
+                .await
+                .is_none()
+        );
+        assert!(state.anti_idle_outbound_pulse().await.is_none());
+    }
+
+    let reply = state
+        .exchange_input_broker(
+            allowed_client(),
+            &attach.broker_token,
+            InputBrokerExchangeObservations {
+                observed_local_activity: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(reply.accepted);
+    assert!(!reply.capture_active);
+    assert!(!reply.lock_should_be_active);
+    assert!(!reply.capture_forwarding_authorized);
+    assert!(
+        state
+            .input_broker_relay()
+            .drain_captured_events()
+            .is_empty()
+    );
+    assert!(state.input_broker_relay().drain_handoff_probe().is_none());
+    assert!(
+        state
+            .anti_idle
+            .last_real_local_input_at
+            .read()
+            .await
+            .is_some()
+    );
+    if platform_windows::runtime::anti_idle_power_supported() {
+        assert!(
+            state
+                .anti_idle_outbound_pulse()
+                .await
+                .expect("local activity pulse")
+                .keep_display_on
+        );
+    }
+
+    *state.anti_idle.last_real_local_input_at.write().await =
+        Some(Instant::now() - std::time::Duration::from_secs(301));
+    let reply = state
+        .exchange_input_broker(
+            allowed_client(),
+            &attach.broker_token,
+            InputBrokerExchangeObservations {
+                injected_frame_count: 5,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(reply.accepted);
+    assert!(
+        state.anti_idle_outbound_pulse().await.is_none(),
+        "remote injection cannot keep a cluster awake forever"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn paused_broker_keeps_clipboard_live_and_allows_only_release_recovery() {
     let (state, root) = service_mode_broker_state("boundless-broker-paused-clipboard").await;
     let peer = join_connected_peer(&state).await;

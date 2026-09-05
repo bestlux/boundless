@@ -497,6 +497,9 @@ message InputBrokerExchangeRequest {
   uint64 failed_inject_batch_id = 29;
   // Keeps the user-session clipboard attachment live without input authority.
   bool input_paused = 30;
+  // Physical input was observed before capture filtering; contains no key data.
+  // Injection reports and paused clipboard-only exchanges are not activity.
+  bool observed_local_activity = 31;
 }
 
 message InputBrokerInjectFrame {

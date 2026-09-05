@@ -448,7 +448,10 @@ pub struct AntiIdlePowerWorker {
 #[cfg(windows)]
 #[derive(Debug)]
 enum PowerWorkerCommand {
-    Apply(u32),
+    Apply {
+        flags: u32,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     Shutdown,
 }
 
@@ -458,16 +461,18 @@ pub struct AntiIdlePowerWorker;
 
 #[cfg(windows)]
 impl AntiIdlePowerWorker {
-    pub fn apply(&mut self, flags: u32) -> Result<()> {
+    pub async fn apply(&mut self, flags: u32) -> Result<()> {
+        let (reply, applied) = tokio::sync::oneshot::channel();
         self.sender
-            .send(PowerWorkerCommand::Apply(flags))
-            .context("send anti-idle worker command")
+            .send(PowerWorkerCommand::Apply { flags, reply })
+            .context("send anti-idle worker command")?;
+        applied.await.context("receive anti-idle worker result")?
     }
 }
 
 #[cfg(not(windows))]
 impl AntiIdlePowerWorker {
-    pub fn apply(&mut self, _flags: u32) -> Result<()> {
+    pub async fn apply(&mut self, _flags: u32) -> Result<()> {
         Ok(())
     }
 }
@@ -528,33 +533,48 @@ pub fn anti_idle_system_on_ac_power() -> Result<bool> {
 
 #[cfg(windows)]
 pub fn spawn_anti_idle_power_worker() -> Result<AntiIdlePowerWorker> {
+    spawn_anti_idle_power_worker_with(|flags| {
+        if unsafe { SetThreadExecutionState(flags) } == 0 {
+            return Err(std::io::Error::last_os_error()).context("SetThreadExecutionState");
+        }
+        Ok(())
+    })
+}
+
+#[cfg(windows)]
+fn spawn_anti_idle_power_worker_with(
+    mut apply: impl FnMut(u32) -> Result<()> + Send + 'static,
+) -> Result<AntiIdlePowerWorker> {
     let (sender, receiver) = std_mpsc::sync_channel::<PowerWorkerCommand>(8);
-    let thread = thread::spawn(move || {
-        let mut last_flags = u32::MAX;
-        while let Ok(command) = receiver.recv() {
-            match command {
-                PowerWorkerCommand::Apply(flags) => {
-                    if flags == last_flags {
-                        continue;
+    let thread = thread::Builder::new()
+        .name("boundless-power".to_string())
+        .spawn(move || {
+            let mut last_flags = u32::MAX;
+            while let Ok(command) = receiver.recv() {
+                match command {
+                    PowerWorkerCommand::Apply { flags, reply } => {
+                        let result = if flags == last_flags {
+                            Ok(())
+                        } else {
+                            apply(flags)
+                        };
+                        if result.is_ok() {
+                            last_flags = flags;
+                        }
+                        let _ = reply.send(result);
                     }
-                    let result = unsafe { SetThreadExecutionState(flags) };
-                    if result == 0 {
-                        tracing::warn!(
-                            flags,
-                            error = %std::io::Error::last_os_error(),
-                            "SetThreadExecutionState failed"
-                        );
-                        continue;
+                    PowerWorkerCommand::Shutdown => {
+                        break;
                     }
-                    last_flags = flags;
-                }
-                PowerWorkerCommand::Shutdown => {
-                    let _ = unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
-                    break;
                 }
             }
-        }
-    });
+            // Execution state belongs to this thread, including its final release.
+            // Run this on explicit shutdown and if all command senders disappear.
+            if let Err(error) = apply(ES_CONTINUOUS) {
+                tracing::warn!(error = ?error, "clear anti-idle execution state failed");
+            }
+        })
+        .context("spawn anti-idle power worker")?;
 
     Ok(AntiIdlePowerWorker {
         sender,
@@ -901,6 +921,86 @@ mod tests {
 
         #[cfg(not(windows))]
         assert_eq!(anti_idle_execution_state_flags(false, false), 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn anti_idle_worker_reports_failure_and_retries_the_same_assertion() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let worker_calls = calls.clone();
+        let mut worker = spawn_anti_idle_power_worker_with(move |flags| {
+            let mut calls = worker_calls.lock().expect("calls");
+            calls.push(flags);
+            if calls.len() == 1 {
+                anyhow::bail!("simulated Windows rejection");
+            }
+            Ok(())
+        })
+        .expect("spawn worker");
+        let flags = anti_idle_execution_state_flags(true, false);
+        assert!(
+            worker
+                .apply(flags)
+                .await
+                .expect_err("native rejection reaches caller")
+                .to_string()
+                .contains("simulated Windows rejection")
+        );
+        worker
+            .apply(flags)
+            .await
+            .expect("same flags retried after failure");
+        worker
+            .apply(flags)
+            .await
+            .expect("successful flags are deduplicated");
+        drop(worker);
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            vec![flags, flags, ES_CONTINUOUS]
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn anti_idle_worker_owns_and_clears_real_windows_assertion_on_one_thread() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let worker_calls = calls.clone();
+        let mut worker = spawn_anti_idle_power_worker_with(move |flags| {
+            let previous = unsafe { SetThreadExecutionState(flags) };
+            if previous == 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("SetThreadExecutionState test");
+            }
+            worker_calls.lock().expect("calls").push((
+                std::thread::current().id(),
+                flags,
+                previous,
+            ));
+            Ok(())
+        })
+        .expect("spawn worker");
+        let flags = anti_idle_execution_state_flags(true, false);
+        worker
+            .apply(flags)
+            .await
+            .expect("actual Windows system assertion");
+        drop(worker);
+
+        let calls = calls.lock().expect("calls");
+        assert_eq!(
+            calls.len(),
+            2,
+            "one assertion and an acknowledged drop release"
+        );
+        assert_ne!(calls[0].0, std::thread::current().id());
+        assert_eq!(calls[0].0, calls[1].0, "release must use the owning thread");
+        assert_eq!(calls[0].1, flags);
+        assert_eq!(calls[1].1, ES_CONTINUOUS);
+        assert_eq!(
+            calls[1].2, flags,
+            "Windows reports the worker's previous assertion on release"
+        );
     }
 
     #[test]

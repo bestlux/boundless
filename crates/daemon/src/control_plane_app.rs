@@ -624,6 +624,7 @@ impl ControlPlaneApp for DaemonControlPlaneApp {
                 &command.broker_token,
                 crate::state::InputBrokerExchangeObservations {
                     captured_events: command.captured_events,
+                    observed_local_activity: command.observed_local_activity,
                     cursor: command.cursor,
                     virtual_bounds: command.virtual_bounds,
                     escape_unlock_count: command.escape_unlock_count,

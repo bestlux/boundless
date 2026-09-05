@@ -182,6 +182,7 @@ pub struct InputBrokerExchangeCommand {
     pub verified_client: Option<VerifiedControlClient>,
     pub broker_token: String,
     pub captured_events: Vec<core_input::InputEvent>,
+    pub observed_local_activity: bool,
     pub cursor: Option<(i32, i32)>,
     pub virtual_bounds: Option<(i32, i32, i32, i32)>,
     pub escape_unlock_count: u32,

@@ -54,6 +54,7 @@ pub enum ClipboardBrokerLocalPayloadDisposition {
 #[derive(Debug, Clone, Default)]
 pub struct InputBrokerExchangeObservations {
     pub captured_events: Vec<InputEvent>,
+    pub observed_local_activity: bool,
     pub cursor: Option<(i32, i32)>,
     pub virtual_bounds: Option<(i32, i32, i32, i32)>,
     pub escape_unlock_count: u32,
@@ -691,6 +692,9 @@ impl AppState {
                     .to_string(),
                 ..Default::default()
             };
+        }
+        if observations.observed_local_activity && !observations.input_paused {
+            self.note_real_local_input_activity().await;
         }
         if let Some(status) = self.input_broker.observe_elevated_injector_status(
             &observations.elevated_injector_state,
