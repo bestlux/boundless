@@ -187,6 +187,20 @@ Incoming (peer frame -> local injection):
    owner, captured payload, or key-down suffix. Clipboard freshness still depends
    on broker heartbeats; clipboard activity alone never sustains input authority.
 
+Safe reset serializes with capture and broker exchanges, revokes input ownership,
+rotates the delivery epoch, clears the capture target, and wakes the input task.
+Service readiness is read from the current broker attachment, so an absent or
+stale broker remains discoverable as `service_session_unsupported` after reset.
+Standalone reset preserves the backend owned by its running input task. Neither
+path requires restarting the daemon to report its current capability. Reset
+discards old payloads and receipts while preserving conservative key/button Ups
+until cleanup is acknowledged; another reset cannot erase pending cleanup.
+
+When the local injection path retains a failed frame, the FIFO head determines
+the next retry deadline. Requeueing that frame before its deadline does not
+notify another immediate drain. New input and ownership revocation still wake
+the task independently, allowing stale work to be cancelled during backoff.
+
 The BND-NEXT-44 candidate changes step 3 only when the user explicitly enables
 administrator-app control. It remains an experimental dogfood capability until
 the installed MSI, UAC, elevated Terminal/IDE, crash cleanup, and two-PC checks

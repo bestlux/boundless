@@ -409,15 +409,19 @@ impl InputBrokerRelay {
         inner.reported_lock_active = false;
         inner.capture_forwarding_authorized = false;
         inner.elevated_injector_status = ElevatedInjectorStatus::default();
-        // `detach_any` is the destructive safe-reset path. Rotate the epoch
-        // whenever delivery state is discarded so a surviving tray cannot
-        // apply or acknowledge a pre-reset batch ID against the new state.
+        // Safe reset revokes payloads and receipts, but it cannot prove that an
+        // in-flight Down never reached Windows. Keep only conservative Ups
+        // until a new broker acknowledges cleanup, including across another
+        // reset before that receipt arrives.
+        if let Some(batch) = inner.inflight_inject_batch.take() {
+            for event in batch.frames.iter().flat_map(|frame| &frame.events) {
+                inner.delivered_held_input.observe(event, false);
+            }
+        }
+        inner.recovery_releases = inner.delivered_held_input.releases().into();
         inner.delivery_epoch = uuid::Uuid::new_v4().to_string();
         inner.next_inject_batch_id = 0;
         inner.last_acked_inject_batch_id = 0;
-        inner.inflight_inject_batch = None;
-        inner.delivered_held_input = DeliveredHeldInput::default();
-        inner.recovery_releases.clear();
         inner.pending_capture_release = None;
         was_attached
     }

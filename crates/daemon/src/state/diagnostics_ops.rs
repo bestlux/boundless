@@ -47,12 +47,20 @@ impl AppState {
             })
             .await?;
 
+        // Order reset with capture and broker exchanges. A pre-reset exchange
+        // cannot stage an old delivery after its epoch has been replaced.
+        let _capture_transition = self.input_capture_transition.lock().await;
         self.transport.clear().await;
         self.outbound_file_transfers.write().await.clear();
         self.file_transfer_records.write().await.clear();
         self.clipboard.clear().await;
         self.input.reset(input_enabled).await;
         self.input_broker.detach_any();
+        if self.input_broker.service_session_input() {
+            self.set_input_lock_runtime(false, false).await;
+        }
+        self.notify_input_capture_wake("safe_reset");
+        self.notify_input_inject_wake("safe_reset");
         self.pairing.clear().await;
         self.invalidate_cached_layout_matrix().await;
 

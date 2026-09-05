@@ -959,6 +959,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn future_retry_waits_without_self_wakes_and_remains_cancellable() {
+        let (state, peer_id, root) = state_with_peer_for_input_test().await;
+        assert!(
+            state
+                .claim_input_owner(&peer_id, false)
+                .await
+                .expect("claim")
+        );
+        state
+            .route_incoming_input_frame(
+                &peer_id,
+                InputFrame {
+                    source_peer_id: peer_id.clone(),
+                    sequence: 1,
+                    timestamp_unix_ms: Utc::now().timestamp_millis(),
+                    events: vec![InputEvent::Key {
+                        scan_code: 1,
+                        state: KeyState::Down,
+                        semantics: KeySemantics::Physical,
+                    }],
+                },
+            )
+            .await
+            .expect("queue frame");
+        let mut retained = state.dequeue_pending_inject_input_frames_up_to(1).await;
+        retained[0].next_retry_at = Some(Instant::now() + Duration::from_secs(60));
+        state
+            .requeue_pending_inject_input_frames_front(retained)
+            .await;
+        let wake = state.input_inject_wake_signal();
+        wake.take_pending();
+        let mut backend = CountingBackend { applied: 0 };
+        for _ in 0..3 {
+            let outcome = drain_pending_inject_frames(&state, &mut backend).await;
+            assert!(!outcome.continue_immediately);
+            assert!(
+                !wake.take_pending(),
+                "future retry must not schedule another immediate drain"
+            );
+        }
+        assert_eq!(backend.applied, 0);
+        assert_eq!(state.pending_inject_input_frame_count().await, 1);
+        state
+            .route_incoming_input_frame(
+                &peer_id,
+                InputFrame {
+                    source_peer_id: peer_id.clone(),
+                    sequence: 2,
+                    timestamp_unix_ms: Utc::now().timestamp_millis(),
+                    events: vec![InputEvent::MouseMove { dx: 2, dy: 0 }],
+                },
+            )
+            .await
+            .expect("fresh input");
+        assert!(wake.take_pending(), "fresh input must wake the runtime");
+        drain_pending_inject_frames(&state, &mut backend).await;
+        assert!(
+            !wake.take_pending(),
+            "fresh input cannot spin while the FIFO head waits"
+        );
+        assert!(state.release_input_owner(&peer_id).await);
+        assert!(
+            wake.take_pending(),
+            "revocation must wake even during retry backoff"
+        );
+        drain_pending_inject_frames(&state, &mut backend).await;
+        assert_eq!(backend.applied, 0);
+        assert_eq!(
+            state.pending_inject_input_frame_count().await,
+            0,
+            "revoked retry must not stay retained"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn retry_deadline_tracks_fifo_head_and_due_frames_resume() {
+        let (state, peer_id, root) = state_with_peer_for_input_test().await;
+        assert!(
+            state
+                .claim_input_owner(&peer_id, false)
+                .await
+                .expect("claim")
+        );
+        for sequence in 1..=2 {
+            state
+                .route_incoming_input_frame(
+                    &peer_id,
+                    InputFrame {
+                        source_peer_id: peer_id.clone(),
+                        sequence,
+                        timestamp_unix_ms: Utc::now().timestamp_millis(),
+                        events: vec![InputEvent::Key {
+                            scan_code: sequence as u16,
+                            state: KeyState::Down,
+                            semantics: KeySemantics::Physical,
+                        }],
+                    },
+                )
+                .await
+                .expect("queue");
+        }
+        let mut frames = state.dequeue_pending_inject_input_frames_up_to(2).await;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        frames[0].next_retry_at = Some(deadline);
+        frames[1].next_retry_at = Some(Instant::now() - Duration::from_secs(1));
+        state
+            .requeue_pending_inject_input_frames_front(frames)
+            .await;
+        assert_eq!(
+            state.next_pending_inject_retry_at().await,
+            Some(deadline),
+            "later retry must not trigger an already elapsed deadline behind a blocked FIFO head"
+        );
+        let mut frames = state.dequeue_pending_inject_input_frames_up_to(2).await;
+        frames[0].next_retry_at = Some(Instant::now() - Duration::from_secs(1));
+        let wake = state.input_inject_wake_signal();
+        wake.take_pending();
+        state
+            .requeue_pending_inject_input_frames_front(frames)
+            .await;
+        assert!(wake.take_pending(), "due retained frames must resume");
+        let mut backend = CountingBackend { applied: 0 };
+        drain_pending_inject_frames(&state, &mut backend).await;
+        assert_eq!(backend.applied, 2);
+        assert_eq!(state.pending_inject_input_frame_count().await, 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn drain_preserves_fifo_when_earlier_frame_retries() {
         let (state, peer_id, root) = state_with_peer_for_input_test().await;
         assert!(

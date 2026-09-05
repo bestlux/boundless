@@ -196,7 +196,8 @@ impl InputState {
         self.inject.pending_inject_frames.write().await.clear();
         *self.control.capture_target_peer_id.write().await = None;
         *self.control.lock_active.write().await = false;
-        *self.control.capture_backend_mode.write().await = "unknown".to_string();
+        // Reset routing authority, not the backend owned by the running input
+        // task. A standalone backend may never change mode after startup.
         self.inject
             .pending_inject_high_water
             .store(0, std::sync::atomic::Ordering::Release);

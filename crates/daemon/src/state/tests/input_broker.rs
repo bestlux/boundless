@@ -528,6 +528,210 @@ async fn service_mode_broker_state(prefix: &str) -> (AppState, std::path::PathBu
     (state, root)
 }
 
+#[tokio::test]
+async fn safe_reset_keeps_service_broker_discoverable_without_runtime_mode_transition() {
+    for previous_attachment in ["absent", "fresh", "stale"] {
+        for all in [false, true] {
+            let (state, root) = service_mode_broker_state("boundless-broker-safe-reset").await;
+            if previous_attachment != "absent" {
+                let attach = state
+                    .attach_input_broker(allowed_client(), "broker".into(), true)
+                    .await;
+                assert!(attach.accepted);
+                state.set_input_lock_runtime(true, true).await;
+                if previous_attachment == "stale" {
+                    state.input_broker.expire_attachment_for_test();
+                }
+            }
+            let capture_wake = state.input_capture_wake_signal();
+            let inject_wake = state.input_inject_wake_signal();
+            capture_wake.take_pending();
+            inject_wake.take_pending();
+
+            state.safe_reset(!all, all).await.expect("safe reset");
+
+            assert_eq!(
+                state.input_capture_backend_mode().await,
+                SERVICE_SESSION_UNSUPPORTED_BACKEND_MODE,
+                "{previous_attachment} broker must remain discoverable after reset"
+            );
+            assert_eq!(state.input_lock_runtime().await, (false, false));
+            assert!(
+                capture_wake.take_pending(),
+                "reset must reconcile local capture"
+            );
+            assert!(
+                inject_wake.take_pending(),
+                "reset must wake pending injection"
+            );
+            let attach = state
+                .attach_input_broker(allowed_client(), "broker".into(), true)
+                .await;
+            assert!(attach.accepted);
+            assert_eq!(
+                state.input_capture_backend_mode().await,
+                INPUT_BROKER_BACKEND_MODE
+            );
+            // Lock capability is published by the capture task after attach.
+            state.set_input_lock_runtime(false, true).await;
+            assert_eq!(state.input_lock_runtime().await, (false, true));
+            state.input_broker.expire_attachment_for_test();
+            assert_eq!(
+                state.input_capture_backend_mode().await,
+                SERVICE_SESSION_UNSUPPORTED_BACKEND_MODE,
+                "staleness must be truthful without a capture-loop cache update"
+            );
+            assert_eq!(state.input_lock_runtime().await, (false, false));
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+}
+
+#[tokio::test]
+async fn safe_reset_running_service_runtime_accepts_broker_without_restart() {
+    let (state, root) = service_mode_broker_state("boundless-running-reset-recovery").await;
+    crate::input::start(state.clone(), InputRuntimeMode::ServiceSessionUnsupported);
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !state.transport_events().await.iter().any(|event| {
+            event.kind == "input_capture_backend_mode"
+                && event.detail == SERVICE_SESSION_UNSUPPORTED_BACKEND_MODE
+        }) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("input task must publish its initial unsupported backend");
+
+    state
+        .safe_reset(true, false)
+        .await
+        .expect("reset absent broker");
+    assert_eq!(
+        state.input_capture_backend_mode().await,
+        SERVICE_SESSION_UNSUPPORTED_BACKEND_MODE
+    );
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(attach.accepted);
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while state.input_lock_runtime().await != (false, true) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("same input task must observe broker attach and restore lock support");
+    assert_eq!(
+        state.input_capture_backend_mode().await,
+        INPUT_BROKER_BACKEND_MODE
+    );
+    state.shutdown_runtime_tasks().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn safe_reset_preserves_standalone_capture_capability_and_revokes_authority() {
+    let (state, root) = broker_state("boundless-direct-safe-reset").await;
+    state.set_input_capture_backend_mode("scripted").await;
+    state.set_input_lock_runtime(true, true).await;
+    let peer = join_connected_peer(&state).await;
+    state
+        .set_input_capture_target(Some(&peer))
+        .await
+        .expect("capture");
+    assert!(state.claim_input_owner(&peer, false).await.expect("claim"));
+    let generation = state.input_authorization_generation().await;
+
+    state.safe_reset(true, false).await.expect("reset");
+
+    assert_eq!(state.input_capture_backend_mode().await, "scripted");
+    assert_eq!(state.input_lock_runtime().await, (false, true));
+    assert_eq!(state.input_capture_target().await, None);
+    assert_eq!(state.input_owner().await, None);
+    assert_ne!(state.input_authorization_generation().await, generation);
+    assert!(
+        !state
+            .attach_input_broker(allowed_client(), "broker".into(), true)
+            .await
+            .accepted,
+        "standalone reset must not enable the service broker route"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn safe_reset_retains_only_release_cleanup_across_broker_reattach() {
+    let (state, root) = service_mode_broker_state("boundless-reset-release-recovery").await;
+    let peer = join_connected_peer(&state).await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(state.claim_input_owner(&peer, false).await.expect("claim"));
+    route_broker_test_events(
+        &state,
+        &peer,
+        1,
+        vec![InputEvent::Key {
+            scan_code: 30,
+            state: KeyState::Down,
+            semantics: core_input::KeySemantics::Physical,
+        }],
+    )
+    .await;
+    let uncertain = state
+        .exchange_input_broker(allowed_client(), &attach.broker_token, Default::default())
+        .await;
+    assert_ne!(uncertain.inject_batch_id, 0);
+
+    state.safe_reset(true, false).await.expect("reset");
+
+    let reattach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(reattach.accepted);
+    assert_ne!(reattach.delivery_epoch, attach.delivery_epoch);
+    let recovery = state
+        .exchange_input_broker(allowed_client(), &reattach.broker_token, Default::default())
+        .await;
+    assert!(recovery.accepted);
+    assert_eq!(
+        recovery.inject_frames.len(),
+        1,
+        "uncertain native Down still requires cleanup"
+    );
+    assert_eq!(
+        recovery.inject_frames[0].events,
+        vec![InputEvent::Key {
+            scan_code: 30,
+            state: KeyState::Up,
+            semantics: core_input::KeySemantics::Physical,
+        }]
+    );
+    // An additional reset before cleanup acknowledgment must retain the Up.
+    state.safe_reset(true, false).await.expect("second reset");
+    let reattach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    let recovery = state
+        .exchange_input_broker(allowed_client(), &reattach.broker_token, Default::default())
+        .await;
+    assert_eq!(recovery.inject_frames.len(), 1);
+    let finished = state
+        .exchange_input_broker(
+            allowed_client(),
+            &reattach.broker_token,
+            InputBrokerExchangeObservations {
+                acked_inject_batch_id: recovery.inject_batch_id,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(finished.accepted);
+    assert!(finished.inject_frames.is_empty());
+    assert_eq!(state.pending_inject_frame_stats().await.0, 0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 async fn join_connected_peer(state: &AppState) -> String {
     let (code, _) = state.create_pairing_code(120).await;
     let peer_id = state
