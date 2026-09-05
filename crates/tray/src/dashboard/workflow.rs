@@ -666,6 +666,16 @@ impl DashboardApp {
                         .color(egui::Color32::LIGHT_RED),
                     );
                 }
+                if elevated_status.direct_fallback_safe
+                    && elevated_status.reason == platform_windows::elevated_input::InputInjectorReason::ParentExited
+                {
+                    ui.label(
+                        egui::RichText::new(
+                            "Administrator-app control stopped unexpectedly. If input sharing has stopped, use Pause input, then Resume input on Home.",
+                        )
+                        .color(egui::Color32::LIGHT_YELLOW),
+                    );
+                }
             });
             ui.collapsing("Pointer behavior", |ui| {
             let mut block_screen_corners = handoff.block_screen_corners;

@@ -155,6 +155,17 @@ Press Ctrl twice on the local keyboard to return control. Home also offers Pause
 & $BoundlessCtl layout preview
 ```
 
+For administrator-launched app windows, enable **Administrator app control**
+under **Sharing** on the receiving PC and approve its Windows prompt locally.
+The helper does not control the UAC consent screen or lock screen.
+
+If a helper failure stops shared input, use that PC's own keyboard and mouse.
+Let cleanup finish, then choose **Pause input** and **Resume input** on Home,
+or switch **Share keyboard and mouse** off and on. Resume waits for cleanup
+before granting input again. A timeout keeps sharing paused; retry after the
+background runtime recovers. Reconnecting the peer alone does not clear this
+input block, and pairing or preference resets are not required.
+
 ## Keeping Peers Awake
 
 New configurations keep the system and display awake on AC power while there is recent keyboard or mouse activity on a participating PC. Activity expires after five minutes by default; connected peers receive a pulse every 30 seconds with a 90-second lease. A connection alone does not keep the PCs awake indefinitely. Normal local typing renews activity without sending those keys to another PC. Paused input and reports of injected remote frames do not create new local activity.

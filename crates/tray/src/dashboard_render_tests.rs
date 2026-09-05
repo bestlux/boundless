@@ -474,7 +474,7 @@ fn dashboard_product_fixtures_render_offscreen() {
 
 #[test]
 fn administrator_control_is_visible_and_only_reports_cleanup_when_blocked() {
-    use platform_windows::elevated_input::{InputInjectorSignatureTrust, InputInjectorState};
+    use platform_windows::elevated_input::{InputInjectorReason, InputInjectorSignatureTrust, InputInjectorState};
 
     for (state, fallback_safe, cleanup_required, expect_active, expect_blocked) in [
         (InputInjectorState::ReadyPendingIdle, true, false, true, false),
@@ -492,6 +492,11 @@ fn administrator_control_is_visible_and_only_reports_cleanup_when_blocked() {
                 commands,
                 status: std::sync::Arc::new(std::sync::Mutex::new(ElevatedInputControllerStatus {
                     state,
+                    reason: if state == InputInjectorState::Off {
+                        InputInjectorReason::ParentExited
+                    } else {
+                        InputInjectorReason::None
+                    },
                     signature_trust: InputInjectorSignatureTrust::UnsignedDogfood,
                     direct_fallback_safe: fallback_safe,
                     direct_recovery_cleanup_required: cleanup_required,
@@ -506,6 +511,9 @@ fn administrator_control_is_visible_and_only_reports_cleanup_when_blocked() {
         harness.assert_text("Enable administrator-app control");
         assert_eq!(harness.text.iter().any(|(text, _)| text.contains("Unsigned dogfood helper active")), expect_active);
         assert_eq!(harness.text.iter().any(|(text, _)| text.contains("Direct input fallback is blocked")), expect_blocked);
+        if state == InputInjectorState::Off {
+            harness.assert_text("Pause input, then Resume input on Home");
+        }
         assert!(receiver.try_recv().is_err(), "rendering must not request elevation or shutdown");
         harness.save_if_requested(&format!("administrator_control_{}", platform_windows::elevated_input::state_name(state)));
     }

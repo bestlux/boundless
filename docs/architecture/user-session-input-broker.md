@@ -140,7 +140,8 @@ Incoming (peer frame -> local injection):
    An uncertain elevated receipt never replays a possible committed prefix.
    The tray retains conservative key/button releases, the detach atomically
    discards the uncertain batch, and the daemon quarantines the affected peer
-   against automatic owner claim until a fresh explicit handoff. A helper crash
+   against automatic owner claim until an explicit local sharing opt-in or
+   local `ClaimInputOwner` command. A helper crash
    permits direct cleanup only after its per-user/session lane mutex disappears.
    A replacement process cannot prove any previous receipt. Before touching
    configuration or queueing peer releases, the daemon clears local lock and
@@ -174,7 +175,10 @@ Incoming (peer frame -> local injection):
    the active hook lock before any control-plane request. The supervisor cancels
    a stalled exchange, releases held input before detach IPC, discards retained
    payload through a session reset, and stays paused until explicit resume.
-   Resume is allowed by the UI only after enabling daemon policy succeeds.
+   Resume waits for the supervisor to confirm pause cleanup and an accepted
+   paused exchange with no outstanding release batch. It then persists an
+   explicit sharing off-to-on transition before releasing the local pause.
+   A timeout leaves local input paused and permits an explicit retry.
    A failed detach never authorizes resuming the paused payload suffix.
    After that bounded cleanup, a no-hook broker session keeps clipboard service
    alive while paused, including after reconnection. Local broker protocol
@@ -183,9 +187,11 @@ Incoming (peer frame -> local injection):
    configuration. This works even when saving the sharing preference fails.
    Paused replies can contain only conservative key/button releases; the tray
    validates that restriction before native application and acknowledges only
-   completed cleanup. Resume permits a fresh handoff and cannot revive the old
-   owner, captured payload, or key-down suffix. Clipboard freshness still depends
-   on broker heartbeats; clipboard activity alone never sustains input authority.
+   completed cleanup. A successful local sharing off-to-on transition removes
+   the automatic-claim quarantine and advances authorization, without restoring
+   an owner, captured payload, or key-down suffix. Broker attachment, reconnect,
+   and no-op policy writes do not provide that consent. Clipboard freshness still
+   depends on broker heartbeats; clipboard activity alone never sustains input authority.
 
 Safe reset serializes with capture and broker exchanges, revokes input ownership,
 rotates the delivery epoch, clears the capture target, and wakes the input task.
@@ -334,8 +340,8 @@ separately.
   two-PC latency evidence warrants it.
 - Input queues and delivery evidence remain in memory. Same-process transient
   recovery preserves exact receipts/suffixes; a replacement process deliberately
-  loses uncertain payload and requires fresh handoff. Hard daemon death also
-  loses the conservative held-state evidence. Persisting receipts alone cannot
+  loses uncertain payload and requires explicit local sharing opt-in. Hard daemon
+  death also loses the conservative held-state evidence. Persisting receipts alone cannot
   atomically commit Windows input side effects and their acknowledgements.
 - The supervisor runs independently of dashboard rendering on its own thread,
   but still shares the tray process lifetime. Full separation into a user-session
