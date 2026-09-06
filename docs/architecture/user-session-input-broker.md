@@ -1,8 +1,9 @@
 # User-Session Broker
 
-Status: MVP for normal unlocked-desktop input and clipboard in service mode;
-the v5.0.15 BND-NEXT-44 ordinary elevated-application path is code-complete but
-still requires installed UAC and two-PC evidence. Lock screen, secure desktop,
+Status: normal unlocked-desktop input and clipboard use the service broker.
+The desktop workflow candidate extends it with image/file exchange, display
+leases and saved administrator-input consent; installed and physical evidence
+is tracked in the dated desktop workflow verification record. Lock screen, secure desktop,
 UAC consent/credential screens, and other users' sessions remain unsupported.
 
 ## Problem
@@ -294,10 +295,17 @@ Clipboard (service mode with broker attached):
 - A signed/UIAccess build additionally requires the expected trusted
   Authenticode chain and publisher. An unsigned build must never advertise or
   negotiate UIAccess.
-- Cancellation or attachment loss latches elevated-app input unavailable until
-  the user explicitly enables it again. No broker, service, sign-in task, crash
-  recovery, or retry loop may launch the `requireAdministrator` injector or
-  create a UAC prompt automatically.
+- The desktop workflow candidate permits automatic helper restoration only
+  after an explicit local setup choice is saved under protected machine consent.
+  The service verifies the current installed tray, exact fresh broker process,
+  selected user and console session before launching the fixed installed helper
+  with that user's linked elevated token. The request supplies no arbitrary
+  executable, user, PID or command. No recovery path opens a UAC prompt.
+- Disable revokes the saved choice; the helper also observes consent, selected
+  session, parent and service lifetime. Uninstall removes consent and an ordinary
+  major upgrade preserves it. Restoring helper availability never restores stale
+  input ownership or uncertain held-state receipts; the existing conservative
+  release and fresh-handoff requirements still apply.
 
 ## Diagnostics
 

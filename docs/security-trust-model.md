@@ -21,7 +21,7 @@ Removing a peer and rotating local trust are different operations. Reset and rot
 | Local control pipe | ACL admits System, local Administrators, and the configured allowed user; operation-specific identity checks further restrict broker and user-session operations. |
 | Tray input broker | Selected user's interactive session; SID, session, PID, and process creation time come from verified Windows client identity, not RPC assertions. |
 | User file operations | Captured unelevated authority for the configured user's active console session; missing or changed authority fails closed for that operation. |
-| Optional elevated injector | Explicitly launched narrow input/release helper for the same split-token administrator account; no general remote-command interface. |
+| Optional elevated injector | Narrow input/release helper for the same split-token administrator account; explicit local setup consent permits authenticated service restoration after restart/sign-in. No general remote-command interface. |
 
 The current MSI still requires `BOUNDLESS_ALLOWED_USER_SID`; its matching helper captures the intended user before UAC. It must not silently substitute the elevating administrator. Moving to a plain MSI and reducing the service to a smaller privileged role are separate roadmap items, not completed consequences of file-I/O impersonation.
 
@@ -32,6 +32,8 @@ Windows defaults to `npipe://./pipe/boundlessd-api`. The service uses identities
 A live broker reconnect and a replacement process have different recovery semantics. Only the same verified process incarnation may retain exact delivery receipts. Process replacement must not replay uncertain key-downs, moves, or wheel events. It can schedule conservative releases, clear ownership, rotate the input epoch, and require a fresh handoff. See the [broker lifetime contract](architecture/user-session-input-broker.md).
 
 In the canonical service + tray-broker mode, the tray's local emergency release remains available when daemon IPC is unavailable. A standalone developer daemon owns its own hooks and still requires daemon acknowledgment for a dashboard pause. Supported input scope is the selected user's unlocked normal desktop. Secure desktop, UAC prompts, lock screen, and other user sessions remain unsupported. The experimental elevated injector is described in the [service guide](user/service-mode.md); unsigned dogfood operation is not a trusted-publisher or UIAccess claim.
+
+Persistent administrator-input consent is a local setup decision protected by an Administrators-owned machine registry ACL. Automatic restoration requires the installed tray and fresh broker incarnation in the selected console session. The service launches only the fixed installed helper using that same user's linked elevated token. Failed restoration does not escalate through a new prompt. Explicit disable and uninstall revoke permission; helper restoration does not restore stale input ownership.
 
 ## User files and diagnostics
 

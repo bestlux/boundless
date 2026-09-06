@@ -52,11 +52,17 @@ This is a restricted file-operation boundary inside the existing service archite
 
 ## Experimental elevated application input
 
-The packaged input injector can be enabled explicitly in Sharing for ordinary administrator-launched applications belonging to the same selected split-token administrator account. It has its own limited input/release protocol and Windows elevation prompt. It does not grant arbitrary remote commands or file access.
+The desktop workflow candidate adds a saved local choice in Sharing for ordinary administrator-launched applications belonging to the same selected split-token administrator account. Enabling administrator-app control once uses the Windows elevation prompt to save that choice. The service can then restore the small input injector after an ordinary tray restart or sign-in, once the new desktop broker is authenticated. The tray and clipboard remain unelevated. This grants only the limited input/release protocol, not remote commands or file access.
 
-Unsigned dogfood builds show **Unknown Publisher** in Windows and identify the feature as experimental in Boundless. Cancellation, a crash, sign-in, or automatic retry must not cause a new elevation prompt. A new explicit enable action is required. This does not support UAC consent/credential desktops, lock screen, other user sessions, or a standard user controlling a different administrator account.
+The saved permission can be disabled in Sharing. Uninstall removes it; an ordinary major upgrade preserves it. Failed automatic restoration does not open another elevation prompt. Unsigned dogfood builds show **Unknown Publisher** in Windows and identify their trust status in Boundless. This does not support UAC consent/credential desktops, lock screen, other user sessions, or a standard user controlling a different administrator account. Installed setup, restart/sign-in and revocation remain acceptance checks in the [desktop workflow verification record](../validation/desktop-workflows-2026-09-06.md).
 
 Process identity and lifetime matter: a newly started broker cannot inherit a dead process's uncertain input delivery. Boundless must release conservatively and require a fresh handoff before continuing. The exact contract and tests are in [User-session input broker](../architecture/user-session-input-broker.md). Installed Windows validation remains necessary before a public elevated-input claim.
+
+## Keep displays on during use
+
+Enable **Keep display on** on each participating PC where that behavior is wanted. Boundless retains the configured recent-activity window and battery choice; the peer cannot override this PC's display opt-out.
+
+In service mode, the daemon owns the policy and the signed-in tray applies a short native display lease. Sharing and CLI status distinguish a requested display assertion from the desktop worker's acknowledgment or failure. The lease expires if the broker or daemon stops responding. Acknowledgment is evidence that Windows accepted the request, not proof that a physical display remained lit; screensavers and deliberate sleep require separate interpretation.
 
 ## Commands
 

@@ -40,7 +40,7 @@ The current local evidence includes a real logging-sink throughput benchmark ove
 
 ## Release And Evidence Boundary
 
-Use current manifests and published release checksums to identify the qualification candidate. The peer-approved test protocol change targets wire 4.5; it is incompatible with 4.4 and requires both peers to run compatible builds. It does not establish that either PC has been upgraded.
+Use current manifests and artifact checksums to identify the qualification candidate. The desktop workflow protocol change targets wire 4.6; it is incompatible with 4.5 and older peers and requires both PCs to run matching builds. It does not establish that either PC has been upgraded.
 
 Configuration schema 7 moves historical default transport/pairing ports to TCP 16100/16200 and backs up supported old configs before migration. Schema 6 already stopped persisting live observations such as connected state and last-seen time while preserving durable configuration/trust data. Rollback requires a private pre-upgrade state backup and compatible old peers; see the [migration guide](user/migration.md) and [network architecture](architecture/network-v1.md).
 
@@ -51,8 +51,8 @@ No physical two-PC validation or installed-app changes are included in the curre
 ## Deferred Scope
 
 - Lock-screen, UAC secure-desktop, other-session, and alternate-admin control remain unsupported. Ordinary elevated-app control has its own limited contract.
-- Folders, multiple files, network-file clipboard workflows, resumable transfer, and public drag/drop claims follow the single-local-file workflow.
-- Automatic cluster layout convergence, fullscreen exception rules, anti-idle enhancements, and additional hotkeys follow the core workflows and their measured usability needs.
+- Folders, multiple files, network-file clipboard workflows and resumable transfer remain deferred. Native single-file drag/drop is included in the active desktop workflow candidate; public claims require its physical acceptance evidence.
+- Automatic cluster layout convergence, fullscreen exception rules and additional hotkeys follow the core workflows and their measured usability needs. Interactive-session display lease reliability is included in the current desktop workflow work.
 - Audio routing, virtual microphone drivers, cloud relay, screen streaming, multicast input, and Linux/macOS feature parity are outside this Windows release plan.
 
 The [superseded V5 roadmap](history/2026-09-04/v5-roadmap.md) preserves the earlier scope and sequencing. It is historical context, not an additional release contract.

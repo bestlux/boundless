@@ -4,9 +4,23 @@ Use **Sharing** to choose what crosses between paired PCs. Clipboard sharing and
 
 ## Clipboard
 
-Clipboard text and bitmap images are implemented, with echo suppression to prevent a received clipboard update from looping between peers. Both PCs need sharing enabled and a live authenticated connection.
+Clipboard sharing sends text and supported image pixels between paired PCs. Both PCs need clipboard sharing enabled, a live authenticated connection and the same protocol-4.6 build. A received update is suppressed from the return path so it does not loop between peers.
 
-Explorer file copy/paste and cross-PC drag/drop are not public product claims. Use **Files** for an explicit file send.
+For images copied from applications such as Discord or ShareX, the Windows reader prefers PNG and also accepts supported Windows bitmap formats. The receiver publishes PNG and Windows bitmap representations for destination applications. Copy an image, move to the other PC, and paste in the destination application. The matching-build Discord/ShareX → Slack acceptance test is still recorded as pending in the [verification record](../validation/desktop-workflows-2026-09-06.md).
+
+Encoded images are limited to 16 MiB, with a separate decoded limit of 33,554,432 pixels / 128 MiB RGBA and a maximum width or height of 16,384 pixels. A compressed file's size does not establish its decoded size. Sharing reports rejected or failed image operations; a transport receipt alone does not prove an application can paste the image.
+
+## Copy one Explorer file
+
+The desktop workflow candidate supports one local regular file. In Explorer, copy the file, move control to the destination PC, wait for its receipt to finish, and paste in Explorer. This uses file-transfer policy and the configured receive folder. It does not convert copied image pixels into an Explorer file.
+
+The file is offered to the selected control target, rather than every paired PC. A newer clipboard choice on the receiving PC supersedes a pending file publication. The source file remains in place. Cut/move, folders, multiple-file selections and network paths have a visible unsupported outcome; use **Files → Send file…** for an explicit supported send. Pasting before receipt completes can still use the previous clipboard, so wait for Files to report completion.
+
+## Drag one file across an edge
+
+Drag a local file from Explorer to an edge configured for the destination PC. Keep holding the mouse button while Boundless prepares the file; then move onto the receiving desktop, Explorer window or accepting application and release to copy it there.
+
+The receiver must finish receipt before the drag can continue. Releasing during preparation cancels the drag; it does not manufacture a later drop. Escape, lost input ownership, disconnect and broker loss also cancel. A completed ordinary receipt may remain in the configured receive folder after a canceled drag, with the outcome shown in Files. Native Explorer/application interoperability and two-PC cancellation remain physical acceptance checks for the candidate.
 
 ## Send and receive files
 

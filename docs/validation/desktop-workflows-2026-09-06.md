@@ -17,14 +17,16 @@ These observations qualify that installed build only. They are not acceptance re
 | --- | --- | --- |
 | Conflict warning | Offscreen dashboard render at 800×600, dark/light themes; persists on Sharing and clears after a process-exit status update; no recorded application commands | Passed on `76d4876`; inspected generated PNGs |
 | Conflict warning | `cargo clippy --locked -p boundless-tray --all-targets -- -D warnings` | Passed on `76d4876` |
-| Protocol migration | Known local protocol migration, including 4.5.0 → 4.6.0 | Pending integrated gate |
+| Protocol migration | Known local protocol migration, including 4.5.0 → 4.6.0; old-peer rejection, canonical acceptance and service-mode migration | Six tests passed in the fresh validation checkout at `908766c` |
 | Images | Bounded encoding/decoding, format selection, publication and failure reporting | Pending integration |
-| Display | Interactive-session request, broker identity, lease expiry and cleanup | Pending integration |
+| Display | Interactive-session request, broker identity, lease expiry and cleanup | Integrated as `ce42868`; four daemon receipt/auth/status tests passed again in the fresh checkout; native acquire/expiry/reacquire/cleanup smoke passed in session 1 in the isolated display worktree |
 | Administrator input | Protected consent, authenticated resume, selected-session launch and revocation | Pending integration |
 | Shell files | File authority, receipt policy, clipboard supersession, native drag lifecycle and cancellation | Pending integration |
 | Integrated Windows build | Workspace format, tests, Clippy; applicable PowerShell smoke; package contracts | Pending integration |
 
-The conflict fixture images are generated under `artifacts/desktop-workflows/ui/` when `BOUNDLESS_UI_ARTIFACT_DIR` is set. Fixture rendering does not open or mutate the installed application.
+The conflict fixture images are generated under `artifacts/desktop-workflows/ui/` when `BOUNDLESS_UI_ARTIFACT_DIR` is set. Its test also passed again in the fresh validation checkout. Fixture rendering does not open or mutate the installed application.
+
+The first worktree checks shared a Cargo target directory. That produced demonstrably mixed dependency artifacts across worktrees, so shared-cache compilation results are provisional. Each worker switched to an exclusive target, and integrated validation uses a fresh checkout with its own default target directory. Only those isolated results count toward the final gate.
 
 ## Physical acceptance on the matching package
 
