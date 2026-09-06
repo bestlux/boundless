@@ -178,6 +178,14 @@ pub struct InputBrokerAttachCommand {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionDisplayExchangeCommand {
+    pub verified_client: Option<VerifiedControlClient>,
+    pub broker_token: String,
+    pub applied_generation: u64,
+    pub applied: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InputBrokerExchangeCommand {
     pub verified_client: Option<VerifiedControlClient>,
     pub broker_token: String,

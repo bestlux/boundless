@@ -796,6 +796,23 @@ impl DashboardApp {
                 .weak(),
             );
             if anti_idle_status.supported {
+                if anti_idle_status.display_required {
+                    if anti_idle_status.display_active {
+                        ui.label("Keep display on: Windows request applied in your desktop session.");
+                    } else {
+                        let display_message = match anti_idle_status.display_state.as_str() {
+                            "apply_failed" => "Windows could not apply the display request; retrying.",
+                            "broker_unavailable" | "awaiting_broker" => "Waiting for the desktop connection to keep the display on.",
+                            _ => "Waiting for Windows to acknowledge the display request.",
+                        };
+                        let warning_color = if ui.visuals().dark_mode {
+                            egui::Color32::from_rgb(230, 170, 70)
+                        } else {
+                            egui::Color32::from_rgb(125, 75, 0)
+                        };
+                        ui.colored_label(warning_color, display_message);
+                    }
+                }
                 let mut anti_idle_enabled = anti_idle_config.enabled;
                 if ui
                     .checkbox(

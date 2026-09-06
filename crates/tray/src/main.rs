@@ -1,5 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod session_display;
+
 #[cfg(not(windows))]
 fn main() {
     eprintln!("boundlesstray is currently supported on Windows only");
@@ -131,6 +134,8 @@ mod windows_app {
         enabled: bool,
         active: bool,
         display_required: bool,
+        display_active: bool,
+        display_state: String,
         reason: String,
     }
 
@@ -434,6 +439,8 @@ mod windows_app {
                             enabled: status.enabled,
                             active: status.active,
                             display_required: status.display_required,
+                            display_active: status.display_active,
+                            display_state: status.display_state,
                             reason: status.reason,
                         })
                         .unwrap_or_default(),

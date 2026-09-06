@@ -81,6 +81,7 @@ mod pairing_ops;
 mod pairing_state;
 mod peer_ops;
 mod routing_helpers;
+mod session_display;
 mod transfer_center_ops;
 mod transport_ops;
 pub(crate) use transport_ops::TransportSessionRegistrationGuard;

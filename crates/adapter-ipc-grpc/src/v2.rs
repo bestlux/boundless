@@ -323,6 +323,32 @@ impl ControlPlaneService for ControlPlaneApi {
         Ok(Response::new(map_anti_idle_status(snapshot)))
     }
 
+    async fn exchange_session_display(
+        &self,
+        request: Request<ipc_api::boundless::v1::SessionDisplayExchangeRequest>,
+    ) -> Result<Response<ipc_api::boundless::v1::SessionDisplayExchangeReply>, Status> {
+        let verified_client = verified_control_client(&request);
+        let request = request.into_inner();
+        let reply = self
+            .app
+            .exchange_session_display(app_commands::SessionDisplayExchangeCommand {
+                verified_client,
+                broker_token: request.broker_token,
+                applied_generation: request.applied_generation,
+                applied: request.applied,
+            })
+            .await
+            .map_err(|_| Status::internal("session display exchange failed"))?;
+        Ok(Response::new(
+            ipc_api::boundless::v1::SessionDisplayExchangeReply {
+                accepted: reply.accepted,
+                generation: reply.generation,
+                display_required: reply.display_required,
+                lease_ms: reply.lease_ms,
+            },
+        ))
+    }
+
     async fn set_anti_idle_config(
         &self,
         request: Request<AntiIdleSetRequest>,
@@ -1332,6 +1358,8 @@ fn map_anti_idle_status(snapshot: AntiIdleStatusSnapshot) -> AntiIdleStatusReply
         enabled: snapshot.enabled,
         active: snapshot.active,
         display_required: snapshot.display_required,
+        display_active: snapshot.display_active,
+        display_state: snapshot.display_state,
         reason: snapshot.reason,
     }
 }

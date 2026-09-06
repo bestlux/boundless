@@ -11,6 +11,31 @@ use std::path::PathBuf;
 
 const ARTIFACT_DIR: &str = "BOUNDLESS_UI_ARTIFACT_DIR";
 
+#[test]
+fn session_display_status_distinguishes_policy_from_native_acknowledgment() {
+    for (state, active, expected) in [
+        ("awaiting_ack", false, "Waiting for Windows to acknowledge the display request."),
+        ("active", true, "Keep display on: Windows request applied in your desktop session."),
+        ("apply_failed", false, "Windows could not apply the display request; retrying."),
+    ] {
+        for light in [false, true] {
+            let mut snapshot = connected_snapshot();
+            snapshot.anti_idle_config.keep_display_on = true;
+            snapshot.anti_idle_status.enabled = true;
+            snapshot.anti_idle_status.active = true;
+            snapshot.anti_idle_status.display_required = true;
+            snapshot.anti_idle_status.display_active = active;
+            snapshot.anti_idle_status.display_state = state.to_string();
+            let mut harness = DashboardHarness::new(snapshot, Tab::Settings, [1100, 1800]);
+            if light { harness.context.set_visuals(egui::Visuals::light()); }
+            harness.settle();
+            harness.assert_text(expected);
+            assert!(harness.app.task_runner.recorded_commands().is_empty());
+            harness.save_if_requested(&format!("session_display_{state}_{}", if light { "light" } else { "dark" }));
+        }
+    }
+}
+
 struct DashboardHarness {
     app: DashboardApp,
     context: egui::Context,

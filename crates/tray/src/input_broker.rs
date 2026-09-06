@@ -1618,6 +1618,7 @@ async fn run_input_broker_session(
     let delivery_epoch = attach.delivery_epoch;
 
     let mut input_client = client.clone();
+    let display_session = crate::session_display::SessionDisplayTask::start(client.clone(), broker_token.clone());
     let clipboard_task = tokio::spawn(clipboard_broker_supervisor_loop(
         client.clone(),
         broker_token.clone(),
@@ -1648,6 +1649,7 @@ async fn run_input_broker_session(
     // its clipboard worker before token cleanup.
     clipboard_task.abort();
     let _ = clipboard_task.await;
+    drop(display_session);
 
     // Preserve the intended held state before fail-open cleanup. A later
     // same-epoch session restores it only after the daemon reauthorizes the
@@ -1773,6 +1775,7 @@ async fn run_paused_broker_session(
     inject_batches.begin_delivery_epoch(&attach.delivery_epoch)?;
     let input_client = client.clone();
     let token = attach.broker_token.clone();
+    let display_session = crate::session_display::SessionDisplayTask::start(client.clone(), token.clone());
     let (result, end) = supervise_paused_broker_channels(
         paused_input_exchange_loop(
             move |request| {
@@ -1791,6 +1794,7 @@ async fn run_paused_broker_session(
     // A failed heartbeat revokes Resume before any asynchronous detach can
     // reset daemon authorization. The guard also covers attach/error exits.
     drop(readiness);
+    drop(display_session);
     if should_detach_input_broker_session(end, inject_batches) {
         let _ = tokio::time::timeout(INPUT_BROKER_CLEANUP_RPC_TIMEOUT,
             client.detach_input_broker(InputBrokerDetachRequest {

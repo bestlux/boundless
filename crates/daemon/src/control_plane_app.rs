@@ -176,6 +176,21 @@ impl ControlPlaneApp for DaemonControlPlaneApp {
         ))
     }
 
+    async fn exchange_session_display(
+        &self,
+        command: app_services::commands::SessionDisplayExchangeCommand,
+    ) -> Result<app_services::queries::SessionDisplayExchangeSnapshot> {
+        Ok(self
+            .state
+            .exchange_session_display(
+                broker_client_identity(command.verified_client),
+                &command.broker_token,
+                command.applied_generation,
+                command.applied,
+            )
+            .await)
+    }
+
     async fn anti_idle_status(&self) -> Result<AntiIdleStatusSnapshot> {
         Ok(build_anti_idle_status_snapshot(
             self.state.anti_idle_runtime_state().await,
@@ -1049,6 +1064,8 @@ fn build_anti_idle_status_snapshot(
         enabled: runtime.enabled,
         active: runtime.active,
         display_required: runtime.display_required,
+        display_active: runtime.display_active,
+        display_state: runtime.display_state.to_string(),
         reason: runtime.reason.as_str().to_string(),
     }
 }

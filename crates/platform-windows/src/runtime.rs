@@ -445,11 +445,16 @@ pub struct AntiIdlePowerWorker {
     thread: Option<JoinHandle<()>>,
 }
 
+/// Interactive display authority is deliberately shorter than ordinary
+/// anti-idle policy. The native thread expires it even if the async host stalls.
+pub const SESSION_DISPLAY_LEASE_MAX: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[cfg(windows)]
 #[derive(Debug)]
 enum PowerWorkerCommand {
     Apply {
         flags: u32,
+        expires_at: Option<std::time::Instant>,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
     Shutdown,
@@ -462,9 +467,29 @@ pub struct AntiIdlePowerWorker;
 #[cfg(windows)]
 impl AntiIdlePowerWorker {
     pub async fn apply(&mut self, flags: u32) -> Result<()> {
+        self.send_apply(flags, None).await
+    }
+
+    pub async fn apply_lease(&mut self, flags: u32, lease: std::time::Duration) -> Result<()> {
+        if lease.is_zero() || lease > SESSION_DISPLAY_LEASE_MAX {
+            anyhow::bail!("invalid session display lease duration");
+        }
+        self.send_apply(flags, Some(std::time::Instant::now() + lease))
+            .await
+    }
+
+    async fn send_apply(
+        &mut self,
+        flags: u32,
+        expires_at: Option<std::time::Instant>,
+    ) -> Result<()> {
         let (reply, applied) = tokio::sync::oneshot::channel();
         self.sender
-            .send(PowerWorkerCommand::Apply { flags, reply })
+            .send(PowerWorkerCommand::Apply {
+                flags,
+                expires_at,
+                reply,
+            })
             .context("send anti-idle worker command")?;
         applied.await.context("receive anti-idle worker result")?
     }
@@ -474,6 +499,10 @@ impl AntiIdlePowerWorker {
 impl AntiIdlePowerWorker {
     pub async fn apply(&mut self, _flags: u32) -> Result<()> {
         Ok(())
+    }
+
+    pub async fn apply_lease(&mut self, _flags: u32, _lease: std::time::Duration) -> Result<()> {
+        anyhow::bail!("session display leases are only supported on Windows")
     }
 }
 
@@ -550,16 +579,41 @@ fn spawn_anti_idle_power_worker_with(
         .name("boundless-power".to_string())
         .spawn(move || {
             let mut last_flags = u32::MAX;
-            while let Ok(command) = receiver.recv() {
+            let mut deadline: Option<std::time::Instant> = None;
+            loop {
+                let command = if let Some(expires_at) = deadline {
+                    match receiver.recv_timeout(expires_at.saturating_duration_since(std::time::Instant::now())) {
+                        Ok(command) => command,
+                        Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                            // Exit on release failure too: Windows removes execution
+                            // requirements when their owning native thread exits.
+                            if let Err(error) = apply(ES_CONTINUOUS) {
+                                tracing::warn!(error = ?error, "expired display lease release failed");
+                                break;
+                            }
+                            last_flags = ES_CONTINUOUS;
+                            deadline = None;
+                            continue;
+                        }
+                    }
+                } else {
+                    match receiver.recv() { Ok(command) => command, Err(_) => break }
+                };
                 match command {
-                    PowerWorkerCommand::Apply { flags, reply } => {
-                        let result = if flags == last_flags {
+                    PowerWorkerCommand::Apply { flags, expires_at, reply } => {
+                        if expires_at.is_some_and(|until| until <= std::time::Instant::now()) {
+                            let _ = reply.send(Err(anyhow::anyhow!("session display lease expired before application")));
+                            continue;
+                        }
+                        let result = if flags == last_flags && expires_at.is_none() {
                             Ok(())
                         } else {
                             apply(flags)
                         };
                         if result.is_ok() {
                             last_flags = flags;
+                            deadline = expires_at;
                         }
                         let _ = reply.send(result);
                     }
@@ -921,6 +975,119 @@ mod tests {
 
         #[cfg(not(windows))]
         assert_eq!(anti_idle_execution_state_flags(false, false), 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires an interactive Windows session; run scripts/dev/session-display-smoke.ps1"]
+    async fn session_display_worker_expires_real_assertion_while_async_host_is_blocked() {
+        let session = crate::input::current_process_session_id().expect("session id");
+        assert_ne!(
+            session, 0,
+            "native display fixture requires an interactive Windows session"
+        );
+        let (observed, events) = std_mpsc::channel();
+        let mut worker = spawn_anti_idle_power_worker_with(move |flags| {
+            let previous = unsafe { SetThreadExecutionState(flags) };
+            if previous == 0 {
+                anyhow::bail!("native execution state call failed");
+            }
+            let _ = observed.send((std::thread::current().id(), flags, previous));
+            Ok(())
+        })
+        .expect("worker");
+        let flags = anti_idle_execution_state_flags(true, true);
+        worker
+            .apply_lease(flags, std::time::Duration::from_millis(80))
+            .await
+            .expect("display lease");
+        let acquired = events
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("acquired");
+        // This is a current-thread Tokio test. Blocking the executor proves
+        // expiration belongs to the native owner, not an async watchdog task.
+        let expired = events
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expired independently");
+        assert_eq!(acquired.0, expired.0);
+        assert_ne!(acquired.0, std::thread::current().id());
+        assert_eq!(acquired.1, flags);
+        assert_eq!(expired.1, ES_CONTINUOUS);
+        assert_eq!(
+            expired.2, flags,
+            "Windows confirms the previous display and system flags"
+        );
+        worker
+            .apply_lease(flags, std::time::Duration::from_secs(1))
+            .await
+            .expect("reacquire after expiry");
+        let _ = events
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("reacquired");
+        drop(worker);
+        assert_eq!(
+            events
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("released on drop")
+                .1,
+            ES_CONTINUOUS
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn session_display_worker_bounds_renewals_and_retries_failed_leases() {
+        let (observed, events) = std_mpsc::channel();
+        let mut fail_first = true;
+        let mut worker = spawn_anti_idle_power_worker_with(move |flags| {
+            let _ = observed.send(flags);
+            if fail_first {
+                fail_first = false;
+                anyhow::bail!("simulated failure");
+            }
+            Ok(())
+        })
+        .expect("worker");
+        let flags = anti_idle_execution_state_flags(true, true);
+        assert!(
+            worker
+                .apply_lease(flags, std::time::Duration::ZERO)
+                .await
+                .is_err()
+        );
+        assert!(
+            worker
+                .apply_lease(
+                    flags,
+                    SESSION_DISPLAY_LEASE_MAX + std::time::Duration::from_millis(1)
+                )
+                .await
+                .is_err()
+        );
+        assert!(events.try_recv().is_err());
+        assert!(
+            worker
+                .apply_lease(flags, std::time::Duration::from_millis(100))
+                .await
+                .is_err()
+        );
+        worker
+            .apply_lease(flags, std::time::Duration::from_millis(100))
+            .await
+            .expect("retry");
+        worker
+            .apply_lease(flags, std::time::Duration::from_millis(150))
+            .await
+            .expect("renew also reapplies native state after resume");
+        assert_eq!(events.recv().expect("failure"), flags);
+        assert_eq!(events.recv().expect("retry"), flags);
+        assert_eq!(events.recv().expect("renew"), flags);
+        assert_eq!(
+            events
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("expiry"),
+            ES_CONTINUOUS
+        );
     }
 
     #[cfg(windows)]

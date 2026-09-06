@@ -28,6 +28,13 @@ use crate::{
 
 #[async_trait]
 pub trait ControlPlaneApp: Send + Sync {
+    async fn exchange_session_display(
+        &self,
+        _command: crate::commands::SessionDisplayExchangeCommand,
+    ) -> Result<crate::queries::SessionDisplayExchangeSnapshot> {
+        anyhow::bail!("session display broker unavailable")
+    }
+
     async fn paired_test_consent(
         &self,
         _peer_id: String,

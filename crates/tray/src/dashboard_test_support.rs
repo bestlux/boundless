@@ -147,6 +147,8 @@ pub(super) fn sample_first_run_snapshot() -> UiSnapshot {
             enabled: true,
             active: false,
             display_required: false,
+            display_active: false,
+            display_state: "off".to_string(),
             reason: "none".to_string(),
         },
         file_transfer_config: UiFileTransferConfig {

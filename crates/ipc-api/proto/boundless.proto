@@ -135,6 +135,23 @@ message AntiIdleStatusReply {
   bool active = 3;
   bool display_required = 4;
   string reason = 5;
+  // Desired display policy and acknowledged native application are distinct.
+  bool display_active = 6;
+  string display_state = 7;
+}
+
+// Local pipe only; uses the current verified input broker attachment.
+message SessionDisplayExchangeRequest {
+  string broker_token = 1;
+  uint64 applied_generation = 2;
+  bool applied = 3;
+}
+
+message SessionDisplayExchangeReply {
+  bool accepted = 1;
+  uint64 generation = 2;
+  bool display_required = 3;
+  uint32 lease_ms = 4;
 }
 
 message AntiIdleSetRequest {
@@ -689,6 +706,7 @@ service ControlPlaneService {
   rpc SetFeature(FeatureSetRequest) returns (OperationReply);
   rpc GetAntiIdleConfig(Empty) returns (AntiIdleConfigReply);
   rpc GetAntiIdleStatus(Empty) returns (AntiIdleStatusReply);
+  rpc ExchangeSessionDisplay(SessionDisplayExchangeRequest) returns (SessionDisplayExchangeReply);
   rpc SetAntiIdleConfig(AntiIdleSetRequest) returns (OperationReply);
   rpc GetFileTransferConfig(Empty) returns (FileTransferConfigReply);
   rpc SetFileTransferConfig(FileTransferSetRequest) returns (OperationReply);

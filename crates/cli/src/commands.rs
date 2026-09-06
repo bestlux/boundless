@@ -1891,7 +1891,7 @@ pub(super) async fn anti_idle_show(endpoint: &str) -> Result<()> {
     let status = client.get_anti_idle_status(Empty {}).await?.into_inner();
 
     println!(
-        "enabled={} recent_activity_window_secs={} allow_on_battery={} keep_display_on={} supported={} active={} display_required={} reason={}",
+        "enabled={} recent_activity_window_secs={} allow_on_battery={} keep_display_on={} supported={} active={} display_required={} display_active={} display_state={} reason={}",
         config.enabled,
         config.recent_activity_window_secs,
         config.allow_on_battery,
@@ -1899,6 +1899,8 @@ pub(super) async fn anti_idle_show(endpoint: &str) -> Result<()> {
         status.supported,
         status.active,
         status.display_required,
+        status.display_active,
+        status.display_state,
         status.reason
     );
     Ok(())
@@ -2574,6 +2576,8 @@ struct UiAntiIdleStatus {
     enabled: bool,
     active: bool,
     display_required: bool,
+    display_active: bool,
+    display_state: String,
     reason: String,
 }
 
@@ -2651,6 +2655,8 @@ pub(super) async fn ui_snapshot(endpoint: &str, start_daemon: bool) -> Result<()
                 enabled: status.enabled,
                 active: status.active,
                 display_required: status.display_required,
+                display_active: status.display_active,
+                display_state: status.display_state,
                 reason: status.reason,
             })
             .unwrap_or(UiAntiIdleStatus {
@@ -2658,6 +2664,8 @@ pub(super) async fn ui_snapshot(endpoint: &str, start_daemon: bool) -> Result<()
                 enabled: false,
                 active: false,
                 display_required: false,
+                display_active: false,
+                display_state: "off".to_string(),
                 reason: "none".to_string(),
             }),
     };

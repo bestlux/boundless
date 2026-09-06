@@ -9,7 +9,14 @@ impl AppState {
     }
 
     pub(crate) async fn anti_idle_runtime_state(&self) -> AntiIdleRuntimeState {
-        *self.anti_idle.runtime.read().await
+        let mut runtime = *self.anti_idle.runtime.read().await;
+        if self.input_broker.service_session_input() {
+            // A cached status cannot outlive its native lease or attachment,
+            // even when the policy worker is delayed or retrying an OS error.
+            (runtime.display_active, runtime.display_state) =
+                self.session_display_status(runtime.display_required).await;
+        }
+        runtime
     }
 
     pub async fn set_anti_idle_config_values(
@@ -106,8 +113,8 @@ impl AppState {
         removed
     }
 
-    /// Computes desired policy; the power runtime publishes it only after the
-    /// owning Windows worker acknowledges the execution-state assertion.
+    /// Computes desired policy. The daemon owns the system assertion; an
+    /// authenticated interactive broker owns display application in service mode.
     pub(crate) async fn reconcile_anti_idle_runtime(&self) -> AntiIdleRuntimeState {
         let config = self.anti_idle_config().await;
         let now = Instant::now();
@@ -164,12 +171,18 @@ impl AppState {
             AntiIdleAssertionReason::None
         };
         let desired_execution_state_flags =
-            platform_windows::runtime::anti_idle_execution_state_flags(active, display_required);
+            platform_windows::runtime::anti_idle_execution_state_flags(
+                active,
+                display_required && !self.input_broker.service_session_input(),
+            );
+        let (display_active, display_state) = self.session_display_status(display_required).await;
         AntiIdleRuntimeState {
             supported,
             enabled: config.enabled,
             active,
             display_required,
+            display_active,
+            display_state,
             battery_suppressed,
             reason,
             desired_execution_state_flags,
@@ -186,11 +199,13 @@ impl AppState {
                 kind: "anti_idle_state_changed".to_string(),
                 peer_id: "self".to_string(),
                 detail: format!(
-                    "supported={} enabled={} active={} display_required={} battery_suppressed={} reason={}",
+                    "supported={} enabled={} active={} display_required={} display_active={} display_state={} battery_suppressed={} reason={}",
                     next.supported,
                     next.enabled,
                     next.active,
                     next.display_required,
+                    next.display_active,
+                    next.display_state,
                     next.battery_suppressed,
                     next.reason.as_str()
                 ),
@@ -287,6 +302,42 @@ mod tests {
             .await
             .expect("join peer");
         (state, peer_id, root)
+    }
+
+    #[tokio::test]
+    async fn session_display_snapshot_does_not_reuse_cached_acknowledgment_after_broker_loss() {
+        let (state, root) = test_state().await;
+        state.input_broker.mark_service_session_input();
+        let cached = AntiIdleRuntimeState {
+            display_required: true,
+            display_active: true,
+            display_state: "active",
+            ..Default::default()
+        };
+        state.publish_anti_idle_runtime(cached).await;
+        let current = state.anti_idle_runtime_state().await;
+        assert!(!current.display_active);
+        assert_eq!(current.display_state, "broker_unavailable");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn service_policy_never_assigns_display_assertion_to_session_zero() {
+        let (state, root) = test_state().await;
+        state.input_broker.mark_service_session_input();
+        state
+            .set_anti_idle_config_values(true, 300, true, true)
+            .await
+            .expect("configure");
+        state.note_real_local_input_activity().await;
+        let desired = state.reconcile_anti_idle_runtime().await;
+        assert_eq!(desired.display_required, desired.supported);
+        assert_eq!(
+            desired.desired_execution_state_flags,
+            platform_windows::runtime::anti_idle_execution_state_flags(desired.active, false),
+            "the interactive session must own its display assertion"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

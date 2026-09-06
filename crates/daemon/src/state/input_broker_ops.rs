@@ -90,7 +90,7 @@ pub struct InputBrokerClientIdentity {
 }
 
 impl InputBrokerClientIdentity {
-    fn process_identity(&self) -> Option<InputBrokerProcessIdentity> {
+    pub(super) fn process_identity(&self) -> Option<InputBrokerProcessIdentity> {
         let process_id = self.process_id.filter(|pid| *pid != 0)?;
         let creation_time = self.process_creation_time.filter(|time| *time != 0)?;
         Some(InputBrokerProcessIdentity {
@@ -141,7 +141,7 @@ impl AppState {
     /// against the transport-verified caller identity. Admin/SYSTEM callers
     /// keep pipe access for diagnostics, but only interactive-session clients
     /// of the configured allowed user pass this gate.
-    fn input_broker_client_rejection(
+    pub(super) fn input_broker_client_rejection(
         &self,
         verified_client: &Option<InputBrokerClientIdentity>,
     ) -> Option<&'static str> {
