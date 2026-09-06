@@ -573,6 +573,9 @@ impl SessionRuntime {
             WireMessage::ClipboardText { machine_id, text } => {
                 if machine_id == session.peer_id {
                     self.retire_inbound_clipboard_images(state, &session.peer_id, "clipboard_text");
+                    state
+                        .supersede_shell_clipboard_receipts(&session.peer_id)
+                        .await;
                 }
                 handle_clipboard_text_message(
                     state,
@@ -585,6 +588,9 @@ impl SessionRuntime {
             }
             WireMessage::ClipboardImage { machine_id, data } => {
                 if machine_id == session.peer_id {
+                    state
+                        .supersede_shell_clipboard_receipts(&session.peer_id)
+                        .await;
                     self.retire_inbound_clipboard_images(
                         state,
                         &session.peer_id,
@@ -607,6 +613,11 @@ impl SessionRuntime {
                 hash_hex,
                 ..
             } => {
+                if machine_id == session.peer_id {
+                    state
+                        .supersede_shell_clipboard_receipts(&session.peer_id)
+                        .await;
+                }
                 let credit_transfer_id = transfer_id.clone();
                 let accepted = handle_clipboard_image_start(
                     state,
@@ -699,6 +710,12 @@ impl SessionRuntime {
                 drag,
             } => {
                 if machine_id == session.peer_id {
+                    if !drag {
+                        self.retire_inbound_clipboard_images(state, &session.peer_id, "shell_file");
+                        state
+                            .supersede_remote_clipboard_with_shell(&session.peer_id)
+                            .await;
+                    }
                     if state
                         .admit_shell_file_receipt(&session.peer_id, &transfer_id, drag)
                         .await

@@ -4,6 +4,7 @@ use control_plane_client::{
     channel, connect_control_plane, default_endpoint, has_access_denied_io_error,
     is_named_pipe_endpoint,
 };
+#[cfg(test)]
 use core_clipboard::validate_bmp_payload as validate_bmp_bytes;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -31,9 +32,11 @@ mod paired_testing;
 
 #[cfg(test)]
 use app_services::desktop::nearby_pairing_port;
+#[cfg(test)]
+use cli_helpers::validate_bmp_payload;
 use cli_helpers::{
     filter_connectable_discovery_records, format_host_port, prompt_pairing_code,
-    prompt_pairing_nonce, resolve_discovered_peer, short_machine_id, validate_bmp_payload,
+    prompt_pairing_nonce, resolve_discovered_peer, short_machine_id,
 };
 use commands::*;
 use console::console_run;

@@ -8,6 +8,12 @@ use core_protocol::{ShellDragPhase, ShellFileReceiptResult};
 const SHELL_RECEIPT_LIMIT: usize = 32;
 const SHELL_RECEIPT_LIFETIME: Duration = Duration::from_secs(120);
 
+pub(super) struct ShellFileSourceIntent {
+    pub(super) delivery: ShellFileDelivery,
+    pub(super) transfer_id: Option<String>,
+    pub(super) clipboard_sequence: Option<u64>,
+}
+
 #[derive(Default)]
 pub(super) struct ShellFileState {
     broker_token: String,
@@ -31,11 +37,36 @@ struct PendingShellReceipt {
     created_at: Instant,
     drag_stage: IncomingDragStage,
     last_source_alive: Instant,
+    input_generation: Option<u64>,
 }
 
 include!("shell_drag_ops.rs");
 
 impl AppState {
+    pub(crate) async fn supersede_shell_clipboard_receipts(&self, peer_id: &str) {
+        self.shell_files.lock().await.receipts.retain(|_, receipt| {
+            receipt.peer_id != peer_id || receipt.delivery != ShellFileDelivery::Clipboard
+        });
+    }
+
+    pub(super) async fn abandon_shell_file_receipt(&self, peer_id: &str, id: &str) {
+        let mut files = self.shell_files.lock().await;
+        if files
+            .receipts
+            .get(id)
+            .is_some_and(|receipt| receipt.peer_id == peer_id)
+        {
+            let receipt = files.receipts.remove(id).expect("matched receipt");
+            if receipt.delivery == ShellFileDelivery::Drag {
+                remember_shell_cancellation(&mut files, peer_id, id);
+                if files.cancelled_drags.len() == SHELL_RECEIPT_LIMIT {
+                    files.cancelled_drags.pop_front();
+                }
+                files.cancelled_drags.push_back(id.to_string());
+            }
+        }
+    }
+
     pub(super) async fn register_outgoing_shell_receipt(&self, peer_id: &str, transfer_id: &str) {
         let mut files = self.shell_files.lock().await;
         files
@@ -164,6 +195,7 @@ impl AppState {
                 created_at: Instant::now(),
                 drag_stage: IncomingDragStage::Receiving,
                 last_source_alive: Instant::now(),
+                input_generation: None,
             },
         );
         Ok(())
@@ -203,6 +235,10 @@ impl AppState {
                 status: "File sharing is waiting for the desktop session.".into(),
                 ..Default::default()
             });
+        }
+        if exchange.source_path.is_some() || exchange.source_error.is_some() {
+            self.observe_local_shell_clipboard(exchange.clipboard_sequence)
+                .await;
         }
         let active_peer_id = self.active_input_capture_target().await;
         let enabled = self.ensure_file_transfer_enabled().await.is_ok();
@@ -245,9 +281,9 @@ impl AppState {
             files.attempted_targets.clear();
             files.clipboard_sequence = Some(exchange.clipboard_sequence);
         }
-        files
-            .receipts
-            .retain(|_, receipt| receipt.created_at.elapsed() < SHELL_RECEIPT_LIFETIME);
+        files.receipts.retain(|id, receipt| {
+            receipt.created_at.elapsed() < SHELL_RECEIPT_LIFETIME && !failed.contains(id)
+        });
         if let Some(id) = files.latest_outgoing_receipt.clone()
             && files
                 .outgoing_receipts
@@ -357,8 +393,11 @@ impl AppState {
                     &peer_id,
                     Path::new(&path),
                     None,
-                    Some(ShellFileDelivery::Clipboard),
-                    None,
+                    Some(ShellFileSourceIntent {
+                        delivery: ShellFileDelivery::Clipboard,
+                        transfer_id: None,
+                        clipboard_sequence: Some(exchange.clipboard_sequence),
+                    }),
                 )
                 .await;
             if let Err(error) = result {

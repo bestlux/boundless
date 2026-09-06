@@ -250,6 +250,43 @@ fn remove_oldest_coalescible_outgoing_input(queue: &mut VecDeque<OutboundPayload
 }
 
 impl AppState {
+    pub(super) async fn observe_local_shell_clipboard(&self, sequence: u64) {
+        let _observation = self.clipboard.observation.lock().await;
+        if !self.input_broker.accept_local_clipboard_sequence(sequence) {
+            return;
+        }
+        let peers = self.connected_peer_ids().await;
+        let mut sync = self.clipboard.sync.write().await;
+        if let Some(previous) = sync.pending_replay.take() {
+            // Include the ordinary fanout, whose cursor may already have left
+            // the state queue, as well as reconnect replay deliveries.
+            for peer in peers.into_iter().chain(previous.inflight_peer_ids) {
+                sync.obsolete_inflight_replay_hashes_by_peer
+                    .entry(peer)
+                    .or_default()
+                    .insert(previous.hash.clone());
+            }
+        }
+        sync.last_observed_hash = None;
+        sync.suppress_echo_hash = None;
+        sync.pending_remote.clear();
+        sync.broker_inflight_remote = None;
+        drop(sync);
+        self.prune_stale_outgoing_clipboard_payloads().await;
+    }
+
+    pub(crate) async fn supersede_remote_clipboard_with_shell(&self, peer_id: &str) {
+        let mut sync = self.clipboard.sync.write().await;
+        sync.pending_remote.retain(|item| item.peer_id != peer_id);
+        if sync
+            .broker_inflight_remote
+            .as_ref()
+            .is_some_and(|item| item.peer_id == peer_id)
+        {
+            sync.broker_inflight_remote = None;
+        }
+    }
+
     pub(crate) async fn set_clipboard_status(&self, status: &str, reason: &str) {
         let mut sync = self.clipboard.sync.write().await;
         sync.last_status = status.to_string();
@@ -304,7 +341,7 @@ impl AppState {
         sync.last_observed_hash = Some(hash);
     }
 
-    async fn should_drop_obsolete_inflight_clipboard_payload(
+    pub(crate) async fn should_drop_obsolete_inflight_clipboard_payload(
         &self,
         peer_id: &str,
         payload: &OutboundPayload,
@@ -878,23 +915,16 @@ impl AppState {
         file_path: &Path,
         previous_transfer_id: Option<String>,
     ) -> Result<String> {
-        self.queue_file_from_path_with_delivery(
-            peer_id,
-            file_path,
-            previous_transfer_id,
-            None,
-            None,
-        )
-        .await
+        self.queue_file_from_path_with_delivery(peer_id, file_path, previous_transfer_id, None)
+            .await
     }
 
-    pub(crate) async fn queue_file_from_path_with_delivery(
+    pub(super) async fn queue_file_from_path_with_delivery(
         &self,
         peer_id: &str,
         file_path: &Path,
         previous_transfer_id: Option<String>,
-        shell_delivery: Option<app_services::shell_files::ShellFileDelivery>,
-        requested_transfer_id: Option<String>,
+        shell_intent: Option<super::shell_file_ops::ShellFileSourceIntent>,
     ) -> Result<String> {
         self.ensure_file_transfer_enabled().await?;
         let Some(_peer) = self.get_peer(peer_id).await else {
@@ -911,7 +941,13 @@ impl AppState {
             .map(|name| name.to_string_lossy().to_string())
             .ok_or_else(|| anyhow::anyhow!("invalid file path"))?;
 
-        let transfer_id = requested_transfer_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let shell_delivery = shell_intent.as_ref().map(|intent| intent.delivery);
+        let source_sequence = shell_intent
+            .as_ref()
+            .and_then(|intent| intent.clipboard_sequence);
+        let transfer_id = shell_intent
+            .and_then(|intent| intent.transfer_id)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let source_path = file_path.to_path_buf();
         let outgoing_projection = |total_bytes| OutgoingFileTransferProjection {
             transfer_id: transfer_id.clone(),
@@ -976,6 +1012,19 @@ impl AppState {
 
         self.ensure_file_transfer_enabled().await?;
         user_io.validate().await?;
+        // Opening a large/slow source can overlap another clipboard change.
+        // Never let the older file intent overtake that newer text/image/file.
+        let _observation = if source_sequence.is_some() {
+            Some(self.clipboard.observation.lock().await)
+        } else {
+            None
+        };
+        if source_sequence.is_some_and(|sequence| {
+            self.input_broker
+                .local_clipboard_sequence_is_obsolete(sequence)
+        }) {
+            anyhow::bail!("newer_clipboard_preserved");
+        }
         self.record_outgoing_file_transfer_queued(outgoing_projection(total_bytes))
             .await;
         self.outbound_file_transfers.write().await.insert(

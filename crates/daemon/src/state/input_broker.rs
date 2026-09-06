@@ -660,9 +660,22 @@ impl InputBrokerRelay {
     /// therefore idempotent.
     pub(crate) fn accept_local_clipboard_sequence(&self, sequence: u64) -> bool {
         let mut inner = self.lock();
-        let is_new = inner.last_accepted_clipboard_sequence != Some(sequence);
-        inner.last_accepted_clipboard_sequence = Some(sequence);
+        let is_new = inner
+            .last_accepted_clipboard_sequence
+            .is_none_or(|previous| {
+                let delta = (sequence as u32).wrapping_sub(previous as u32);
+                delta != 0 && delta < (1 << 31)
+            });
+        if is_new {
+            inner.last_accepted_clipboard_sequence = Some(sequence);
+        }
         is_new
+    }
+
+    pub(crate) fn local_clipboard_sequence_is_obsolete(&self, sequence: u64) -> bool {
+        self.lock()
+            .last_accepted_clipboard_sequence
+            .is_some_and(|previous| (sequence as u32).wrapping_sub(previous as u32) >= (1 << 31))
     }
 
     /// Synthesizes release events for keys/buttons the broker reported as
@@ -968,6 +981,17 @@ fn release_events_for_pressed_state(inner: &InputBrokerRelayInner) -> Vec<InputE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_observations_reject_late_older_reads_and_allow_windows_counter_wrap() {
+        let relay = InputBrokerRelay::default();
+        assert!(relay.accept_local_clipboard_sequence(u64::from(u32::MAX - 1)));
+        assert!(relay.accept_local_clipboard_sequence(1));
+        assert!(relay.local_clipboard_sequence_is_obsolete(u64::from(u32::MAX)));
+        assert!(!relay.accept_local_clipboard_sequence(u64::from(u32::MAX)));
+        assert!(!relay.accept_local_clipboard_sequence(1));
+        assert!(relay.accept_local_clipboard_sequence(2));
+    }
 
     #[cfg(windows)]
     #[test]

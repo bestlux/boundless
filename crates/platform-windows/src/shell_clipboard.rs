@@ -124,12 +124,17 @@ pub fn validate_local_file_handle(file: &File) -> Result<()> {
 
 /// Compare under the clipboard lock, then publish COPY-only HDROP with echo marker.
 /// A newer local copy always wins. No path is opened here and files are never launched.
-pub fn publish_received_file(path: &str, expected_sequence: u64) -> Result<u64> {
+pub fn publish_received_file(
+    path: &str,
+    expected_sequence: u64,
+    authorize: impl FnOnce() -> Result<()>,
+) -> Result<u64> {
     if !is_local_dos_path(path) {
         bail!("invalid_received_file");
     }
-    let _guard =
-        clipboard_win::Clipboard::new_attempts(1).map_err(|_| anyhow::anyhow!("clipboard_busy"))?;
+    let owner = crate::clipboard_backend::ClipboardOwner::new()?;
+    let _guard = clipboard_win::Clipboard::new_attempts_for(owner.0, 1)
+        .map_err(|_| anyhow::anyhow!("clipboard_busy"))?;
     if sequence_number() != Some(expected_sequence) {
         bail!("newer_clipboard_preserved");
     }
@@ -139,6 +144,7 @@ pub fn publish_received_file(path: &str, expected_sequence: u64) -> Result<u64> 
     let effect = clipboard_win::register_format("Preferred DropEffect")
         .ok_or_else(|| anyhow::anyhow!("clipboard_format_unavailable"))?
         .get();
+    authorize()?;
     clipboard_win::raw::set(marker, b"received")
         .map_err(|_| anyhow::anyhow!("clipboard_write_failed"))?;
     clipboard_win::raw::set_file_list_with(&[path], clipboard_win::options::NoClear)

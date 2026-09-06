@@ -136,6 +136,9 @@ impl AppState {
 
     pub(crate) fn clipboard_backend_mode(&self) -> &'static str {
         if !self.clipboard_uses_broker() {
+            if crate::clipboard::memory_clipboard_requested() {
+                return "memory";
+            }
             return CLIPBOARD_DIRECT_BACKEND_MODE;
         }
         if self.input_broker.is_attached_fresh(Instant::now()) {
@@ -566,6 +569,11 @@ impl AppState {
             };
         }
 
+        let _observation = self.clipboard.observation.lock().await;
+        let obsolete_local = local_sequence.is_some_and(|sequence| {
+            self.input_broker
+                .local_clipboard_sequence_is_obsolete(sequence)
+        });
         if local_read_status != core_clipboard::ClipboardReadRejection::None {
             self.set_clipboard_status("rejected", local_read_status.reason())
                 .await;
@@ -607,6 +615,11 @@ impl AppState {
         let (local_payload_disposition, local_update_supersedes_remote) =
             match (local_payload, local_sequence) {
                 (None, _) => (ClipboardBrokerLocalPayloadDisposition::NotSubmitted, false),
+                (Some(_), Some(_)) if obsolete_local => {
+                    // A shell-file copy can finish its observation while an
+                    // older image is still decoding on the desktop worker.
+                    (ClipboardBrokerLocalPayloadDisposition::Accepted, false)
+                }
                 (Some(_), None) => {
                     message =
                         "clipboard broker local payload rejected: sequence missing".to_string();

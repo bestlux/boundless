@@ -232,9 +232,30 @@ fn apply_shell_drag_commands(
     }
 }
 
+enum ShellClipboardResult {
+    Read(Result<(u64, platform_windows::shell_clipboard::FileSelection)>),
+    Published(Result<u64>),
+}
+
+fn gate_shell_drag_capture(
+    batch: &mut BrokerCaptureBatch,
+    admitted: bool,
+    local_button_gesture: bool,
+) {
+    if admitted {
+        batch.captured_events.clear();
+    }
+    if admitted || local_button_gesture {
+        batch.handoff_probe = None;
+    }
+}
+
 async fn shell_file_broker_loop(mut client: ControlPlaneServiceClient<Channel>, token: String) {
     let mut report = None;
     let mut last_applied = None;
+    let mut clipboard_job: Option<NativeClipboardJob<ShellClipboardResult>> = None;
+    let mut publishing_id: Option<String> = None;
+    let mut cached_selection = None;
     let mut service = tokio::task::spawn_blocking(|| ShellDragService::start(Vec::new()))
         .await
         .ok()
@@ -256,13 +277,45 @@ async fn shell_file_broker_loop(mut client: ControlPlaneServiceClient<Channel>, 
         if progress.fault.is_some() {
             drop(service.take());
         }
-        let (sequence, selection) = match platform_windows::shell_clipboard::read_selection() {
-            Ok(value) => value,
-            Err(_) => (
-                platform_windows::shell_clipboard::sequence_number().unwrap_or_default(),
-                platform_windows::shell_clipboard::FileSelection::None,
-            ),
-        };
+        if let Some(job) = clipboard_job.as_mut() {
+            let completed = match job.poll() {
+                Ok(None) => None,
+                Ok(Some(value)) => Some(value),
+                Err(error) => Some(ShellClipboardResult::Published(Err(error))),
+            };
+            if let Some(completed) = completed {
+                clipboard_job = None;
+                match completed {
+                    ShellClipboardResult::Read(result) => {
+                        cached_selection = result.ok();
+                    }
+                    ShellClipboardResult::Published(result) => {
+                        if let Some(id) = publishing_id.take()
+                            && !result
+                                .as_ref()
+                                .is_err_and(|error| error.to_string() == "clipboard_busy")
+                        {
+                            report = Some(ShellFileReceiptReport {
+                                transfer_id: id.clone(),
+                                applied: result.is_ok(),
+                                applied_sequence: result.as_ref().ok().copied(),
+                                reason: result
+                                    .err()
+                                    .map(|error| error.to_string())
+                                    .unwrap_or_default(),
+                            });
+                            last_applied = Some(id);
+                        }
+                    }
+                }
+            }
+        }
+        let sequence = platform_windows::shell_clipboard::sequence_number().unwrap_or_default();
+        let selection = cached_selection
+            .as_ref()
+            .filter(|(observed, _)| *observed == sequence)
+            .map(|(_, selection)| selection.clone())
+            .unwrap_or(platform_windows::shell_clipboard::FileSelection::None);
         let (source_path, source_error) = match selection {
             platform_windows::shell_clipboard::FileSelection::None => (None, None),
             platform_windows::shell_clipboard::FileSelection::Single(path) => {
@@ -293,11 +346,15 @@ async fn shell_file_broker_loop(mut client: ControlPlaneServiceClient<Channel>, 
             Ok(Ok(reply)) => match serde_json::from_str(&reply.into_inner().exchange_json) {
                 Ok(reply) => reply,
                 Err(_) => {
+                    clipboard_job = None;
+                    publishing_id = None;
                     set_shell_file_status("File sharing response unavailable.");
                     continue;
                 }
             },
             _ => {
+                clipboard_job = None;
+                publishing_id = None;
                 set_shell_file_status("File sharing is reconnecting.");
                 continue;
             }
@@ -317,33 +374,39 @@ async fn shell_file_broker_loop(mut client: ControlPlaneServiceClient<Channel>, 
         if let Some(native) = &service {
             apply_shell_drag_commands(native, &mut progress, &reply, &mut pending_drag_events);
         }
-        if let Some(receipt) = reply.receipt {
-            if last_applied.as_deref() == Some(receipt.transfer_id.as_str()) {
-                continue;
-            }
-            if receipt.delivery != ShellFileDelivery::Clipboard {
-                continue;
-            }
-            let result = platform_windows::shell_clipboard::publish_received_file(
-                &receipt.path,
-                receipt.expected_clipboard_sequence,
-            );
-            if result
-                .as_ref()
-                .is_err_and(|error| error.to_string() == "clipboard_busy")
-            {
-                continue;
-            }
-            report = Some(ShellFileReceiptReport {
-                transfer_id: receipt.transfer_id.clone(),
-                applied: result.is_ok(),
-                applied_sequence: result.as_ref().ok().copied(),
-                reason: result
-                    .err()
-                    .map(|error| error.to_string())
-                    .unwrap_or_default(),
+        if clipboard_job.is_none() {
+            let pending_receipt = reply.receipt.filter(|receipt| {
+                last_applied.as_deref() != Some(receipt.transfer_id.as_str())
+                    && receipt.delivery == ShellFileDelivery::Clipboard
             });
-            last_applied = Some(receipt.transfer_id);
+            let started = if let Some(receipt) = pending_receipt {
+                publishing_id = Some(receipt.transfer_id);
+                NativeClipboardJob::start(move |authority| {
+                    ShellClipboardResult::Published(
+                        platform_windows::shell_clipboard::publish_received_file(
+                            &receipt.path,
+                            receipt.expected_clipboard_sequence,
+                            || authority.check(),
+                        ),
+                    )
+                })
+            } else if cached_selection
+                .as_ref()
+                .is_none_or(|(observed, _)| *observed != sequence)
+            {
+                publishing_id = None;
+                NativeClipboardJob::start(|_| {
+                    ShellClipboardResult::Read(platform_windows::shell_clipboard::read_selection())
+                })
+            } else {
+                Ok(None)
+            };
+            match started {
+                Ok(job) => clipboard_job = job,
+                Err(_) => set_shell_file_status(
+                    "Windows clipboard is unavailable. File dragging can continue.",
+                ),
+            }
         }
     }
 }
@@ -351,6 +414,34 @@ async fn shell_file_broker_loop(mut client: ControlPlaneServiceClient<Channel>, 
 #[cfg(test)]
 mod shell_file_broker_tests {
     use super::*;
+    #[test]
+    fn physical_drag_gates_edge_probe_before_ole_admission_without_dropping_remote_motion() {
+        let mut forwarding = BrokerCaptureForwardingGate::default();
+        let mut batch = forwarding.prepare_batch(
+            vec![core_input::InputEvent::MouseMove { dx: 80, dy: 0 }],
+            false,
+            true,
+        );
+        assert!(batch.handoff_probe.is_some());
+        gate_shell_drag_capture(&mut batch, false, true); // hook beat DragEnter
+        assert!(batch.handoff_probe.is_none());
+        assert!(batch.observed_local_activity);
+        let mut remote = BrokerCaptureBatch {
+            captured_events: vec![core_input::InputEvent::MouseMove { dx: 8, dy: 0 }],
+            ..Default::default()
+        };
+        gate_shell_drag_capture(&mut remote, false, true); // committed remote drag
+        assert_eq!(remote.captured_events.len(), 1);
+        gate_shell_drag_capture(&mut remote, true, true); // source still preparing
+        assert!(remote.captured_events.is_empty());
+        let mut ordinary = forwarding.prepare_batch(
+            vec![core_input::InputEvent::MouseMove { dx: 80, dy: 0 }],
+            false,
+            true,
+        );
+        gate_shell_drag_capture(&mut ordinary, false, false);
+        assert_eq!(ordinary.handoff_probe, Some((80, 0)));
+    }
     #[test]
     fn native_drag_zones_follow_configured_edges_and_exclude_corners() {
         let zones = shell_drag_zones(

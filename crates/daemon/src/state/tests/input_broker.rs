@@ -3667,6 +3667,83 @@ async fn newer_local_clipboard_payload_supersedes_broker_inflight_remote() {
 }
 
 #[tokio::test]
+async fn shell_file_copy_supersedes_old_image_and_rejects_late_decode_without_losing_new_copy() {
+    use app_services::shell_files::ShellFileExchange;
+    let (state, root) = service_mode_broker_state("boundless-shell-clipboard-order").await;
+    let peer = join_connected_peer(&state).await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "fixture".into(), true)
+        .await;
+    let old_image = ClipboardPayload::Image(minimal_bmp_payload(12));
+    let none = core_clipboard::ClipboardReadRejection::None;
+    state
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            Some(old_image.clone()),
+            Some(8),
+            None,
+            none,
+        )
+        .await;
+    let in_flight = state.drain_outgoing(&peer).await;
+    assert!(
+        in_flight
+            .iter()
+            .any(|payload| matches!(payload, OutboundPayload::ClipboardImage { .. }))
+    );
+    let file_copy = || ShellFileExchange {
+        clipboard_sequence: 9,
+        source_path: Some("C:\\synthetic\\file.txt".into()),
+        ..Default::default()
+    };
+    state
+        .exchange_shell_file_broker(allowed_client(), &attach.broker_token, file_copy())
+        .await
+        .unwrap();
+    state.requeue_outgoing_front(&peer, in_flight).await;
+    assert!(
+        state.drain_outgoing(&peer).await.is_empty(),
+        "older image cursor/replay must not survive a file copy"
+    );
+    state
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            Some(old_image),
+            Some(8),
+            None,
+            none,
+        )
+        .await;
+    assert!(
+        state.drain_outgoing(&peer).await.is_empty(),
+        "slow older decode must not recreate image replay"
+    );
+    state
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            Some(ClipboardPayload::Text("newest".into())),
+            Some(10),
+            None,
+            none,
+        )
+        .await;
+    state
+        .exchange_shell_file_broker(allowed_client(), &attach.broker_token, file_copy())
+        .await
+        .unwrap();
+    assert!(
+        state.drain_outgoing(&peer).await.iter().any(
+            |payload| matches!(payload, OutboundPayload::ClipboardText { text } if text == "newest")
+        ),
+        "late file observation must preserve newer text"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn same_clipboard_sequence_retry_does_not_discard_newer_remote() {
     let (state, root) =
         service_mode_broker_state("boundless-broker-clipboard-sequence-retry-test").await;

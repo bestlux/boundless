@@ -194,6 +194,7 @@ fn sanitize_clipboard_metadata_token(
                 | "hash_mismatch"
                 | "clipboard_text"
                 | "clipboard_image_inline"
+                | "shell_file"
                 | "invalid_image"
                 | "image_too_large"
                 | "image_dimensions_too_large"

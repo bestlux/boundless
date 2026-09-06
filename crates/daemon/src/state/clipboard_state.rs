@@ -36,6 +36,8 @@ pub(super) struct ClipboardSyncState {
 #[derive(Debug, Default)]
 pub(super) struct ClipboardState {
     pub(super) sync: RwLock<ClipboardSyncState>,
+    // Serialize image/text and shell-file observations from the same desktop.
+    pub(super) observation: tokio::sync::Mutex<()>,
 }
 
 impl ClipboardState {

@@ -1528,6 +1528,83 @@ mod tests {
                     == "payload_type=image disposition=superseded reason=clipboard_image_inline"
         }));
 
+        // A newer Explorer file intent also retires image bytes already in
+        // flight, even if receive policy subsequently declines that file.
+        let old_image_id = "file-retired-image".to_string();
+        remote
+            .send_frame(WireMessage::ClipboardImageStart {
+                machine_id: peer_id.clone(),
+                transfer_id: old_image_id.clone(),
+                total_bytes: image_one.len() as u64,
+                hash_hex: clipboard_image_hash_hex(&image_one),
+            })
+            .await;
+        remote.read_until("image before file intent", |frame| matches!(frame,
+            WireMessage::ClipboardImageChunkCredit { transfer_id, .. } if transfer_id == &old_image_id)).await;
+        let file_id = uuid::Uuid::new_v4().to_string();
+        remote
+            .send_frame(WireMessage::ShellFileStart {
+                machine_id: peer_id.clone(),
+                transfer_id: file_id.clone(),
+                file_name: "synthetic.txt".into(),
+                total_bytes: 1,
+                drag: false,
+            })
+            .await;
+        remote
+            .read_until("file intent processed", |frame| {
+                matches!(frame,
+            WireMessage::FileTransferRejected { transfer_id, .. } if transfer_id == &file_id)
+            })
+            .await;
+        for data in image_one.chunks(8 * 1024) {
+            remote
+                .send_frame(WireMessage::ClipboardImageChunk {
+                    transfer_id: old_image_id.clone(),
+                    data: data.to_vec(),
+                })
+                .await;
+        }
+        remote
+            .send_frame(WireMessage::ClipboardImageEnd {
+                transfer_id: old_image_id,
+            })
+            .await;
+        remote
+            .send_frame(WireMessage::ClipboardText {
+                machine_id: peer_id.clone(),
+                text: "after-file".into(),
+            })
+            .await;
+        let barrier = "after-file-barrier".to_string();
+        remote
+            .send_frame(WireMessage::ClipboardImageStart {
+                machine_id: peer_id.clone(),
+                transfer_id: barrier.clone(),
+                total_bytes: 64,
+                hash_hex: "barrier-hash".into(),
+            })
+            .await;
+        remote
+            .read_until("late image end processed", |frame| {
+                matches!(frame,
+            WireMessage::ClipboardImageChunkCredit { transfer_id, .. } if transfer_id == &barrier)
+            })
+            .await;
+        assert!(
+            matches!(state.dequeue_remote_clipboard_payload().await.unwrap().payload,
+            ClipboardPayload::Text(ref value) if value == "after-file")
+        );
+        assert!(state.dequeue_remote_clipboard_payload().await.is_none());
+        assert!(
+            state
+                .transport_events()
+                .await
+                .iter()
+                .any(|event| event.kind == "clipboard_image_superseded"
+                    && event.detail.ends_with("reason=shell_file"))
+        );
+
         remote.disconnect().await;
         session
             .await

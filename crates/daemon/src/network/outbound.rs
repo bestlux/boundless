@@ -158,6 +158,14 @@ where
     .await;
     prune_orphaned_clipboard_transfer_flows(state, peer_id, writer_ctx.outbound_transfer_flow)
         .await;
+    if result.is_ok() {
+        // The session is the sole consumer of this peer's bulk queue. Every
+        // drained cursor has now completed, been dropped, or passed through
+        // requeue's supersession check; old hash tombstones can be retired.
+        state
+            .clear_obsolete_inflight_clipboard_replays_for_peer(peer_id)
+            .await;
+    }
     result
 }
 
@@ -176,6 +184,20 @@ async fn coalesce_pending_clipboard_payloads(
     pending: Vec<OutboundPayload>,
     outbound_transfer_flow: &mut OutboundTransferFlows,
 ) -> Vec<OutboundPayload> {
+    let mut current = Vec::with_capacity(pending.len());
+    for payload in pending {
+        if state
+            .should_drop_obsolete_inflight_clipboard_payload(peer_id, &payload)
+            .await
+        {
+            if let OutboundPayload::ClipboardImageCursor { transfer_id, .. } = &payload {
+                remove_outbound_transfer_flow(outbound_transfer_flow, transfer_id);
+            }
+        } else {
+            current.push(payload);
+        }
+    }
+    let pending = current;
     let latest_clipboard_index = if state.has_queued_outgoing_clipboard_payload(peer_id).await {
         None
     } else {

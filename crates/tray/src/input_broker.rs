@@ -1929,15 +1929,20 @@ async fn input_broker_exchange_loop(
         safety_unlock.observe(pump.drain_control_actions());
         let observed_events = pump.poll_events();
         let observed_event_count = observed_events.len();
+        // The input hook can observe the boundary before OLE dispatches
+        // DragEnter. Withhold ordinary edge probes for the whole local held
+        // button gesture, so the native file admission owns the first handoff.
+        let local_button_gesture = platform_windows::input::is_virtual_key_down(1)
+            || observed_events.iter().any(|event| matches!(event,
+                core_input::InputEvent::MouseButton {
+                    button: core_input::MouseButton::Left, ..
+                }));
         let mut capture_batch = capture_forwarding.prepare_batch(
             observed_events,
             pump.lock_active(),
             safety_unlock.should_forward_captured_events(),
         );
-        if shell_drag_handoff_waiting() {
-            capture_batch.captured_events.clear();
-            capture_batch.handoff_probe = None;
-        }
+        gate_shell_drag_capture(&mut capture_batch, shell_drag_handoff_waiting(), local_button_gesture);
         let captured = capture_batch.captured_events;
         let handoff_probe = capture_batch.handoff_probe;
         let cursor = pump
@@ -4760,7 +4765,7 @@ async fn clipboard_broker_exchange_once(
                 "boundless clipboard remote payload deferred because a newer local value is pending"
             );
         } else {
-            let result = write_clipboard_payload(remote_payload).await;
+            let result = write_clipboard_payload(remote_payload, state.last_sequence).await;
             state.stage_apply_report(ClipboardBrokerApplyReport {
                 source_peer_id: reply.remote_source_peer_id,
                 hash: reply.remote_hash,
@@ -4872,14 +4877,27 @@ async fn stage_clipboard_payload_if_changed(
     }
 }
 
-async fn write_clipboard_payload(payload: ClipboardBrokerPayload) -> Result<()> {
+async fn write_clipboard_payload(payload: ClipboardBrokerPayload, expected_sequence: Option<u64>) -> Result<()> {
     let payload = clipboard_payload_from_proto(payload).context("clipboard broker payload empty")?;
-    tokio::task::spawn_blocking(move || {
+    let expected_sequence = expected_sequence.context("clipboard observation unavailable")?;
+    let Some(mut job) = NativeClipboardJob::start(move |authority| {
         let mut backend = WindowsClipboardBackend;
-        backend.write_payload(&payload)
-    })
-    .await
-    .context("clipboard write task panicked")?
+        backend.write_payload_guarded(&payload, || {
+            authority.check()?;
+            if platform_windows::shell_clipboard::sequence_number() != Some(expected_sequence) {
+                bail!("newer_clipboard_preserved");
+            }
+            Ok(())
+        })
+    })? else {
+        bail!("clipboard_busy");
+    };
+    loop {
+        if let Some(result) = job.poll()? {
+            return result;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 fn clipboard_payload_from_proto(

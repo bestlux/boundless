@@ -56,7 +56,7 @@ impl ClipboardRuntimeState for AppState {
     }
     fn clipboard_runtime_mode(&self) -> ClipboardRuntimeMode {
         match self.clipboard_backend_mode() {
-            crate::state::CLIPBOARD_DIRECT_BACKEND_MODE => ClipboardRuntimeMode::Direct,
+            crate::state::CLIPBOARD_DIRECT_BACKEND_MODE | "memory" => ClipboardRuntimeMode::Direct,
             crate::state::CLIPBOARD_USER_SESSION_BROKER_MODE => ClipboardRuntimeMode::Brokered,
             _ => ClipboardRuntimeMode::BrokerUnavailable,
         }
@@ -253,6 +253,9 @@ trait ClipboardBackend: Send {
 }
 
 fn clipboard_backend() -> Box<dyn ClipboardBackend> {
+    if memory_clipboard_requested() {
+        return Box::<MemoryClipboardBackend>::default();
+    }
     #[cfg(windows)]
     {
         Box::new(WindowsClipboardBackendAdapter(WindowsClipboardBackend))
@@ -261,6 +264,34 @@ fn clipboard_backend() -> Box<dyn ClipboardBackend> {
     #[cfg(not(windows))]
     {
         Box::new(NoopClipboardBackend)
+    }
+}
+
+/// Smoke processes must never open the interactive desktop clipboard. This is
+/// an explicit process-local diagnostic override, also exposed in daemon status.
+pub(crate) fn memory_clipboard_requested() -> bool {
+    std::env::var("BOUNDLESS_CLIPBOARD_BACKEND").as_deref() == Ok("memory")
+}
+
+#[derive(Default)]
+struct MemoryClipboardBackend {
+    sequence: u64,
+    payload: Option<ClipboardPayload>,
+}
+
+impl ClipboardBackend for MemoryClipboardBackend {
+    fn sequence_number(&mut self) -> Option<u64> {
+        Some(self.sequence)
+    }
+
+    fn read_payload(&mut self) -> Result<Option<ClipboardPayload>> {
+        Ok(self.payload.clone())
+    }
+
+    fn write_payload(&mut self, payload: &ClipboardPayload) -> Result<()> {
+        self.payload = Some(payload.clone());
+        self.sequence = self.sequence.wrapping_add(1);
+        Ok(())
     }
 }
 
@@ -324,6 +355,28 @@ mod tests {
     use anyhow::anyhow;
 
     use super::*;
+
+    #[tokio::test]
+    async fn smoke_clipboard_backends_are_private_and_apply_real_payload_state() {
+        let state = FakeRuntimeState::default();
+        state.push_remote(PendingRemoteClipboardPayload {
+            peer_id: "fixture".into(),
+            payload: ClipboardPayload::Text("synthetic".into()),
+            hash: core_clipboard::text_hash_hex("synthetic"),
+            retry_count: 0,
+        });
+        let mut first = MemoryClipboardBackend::default();
+        let mut other = MemoryClipboardBackend::default();
+        tick_clipboard_runtime(&state, &mut first, &mut None).await;
+        assert_eq!(
+            first.read_payload().unwrap(),
+            Some(ClipboardPayload::Text("synthetic".into()))
+        );
+        assert_eq!(first.sequence_number(), Some(1));
+        assert_eq!(other.read_payload().unwrap(), None);
+        assert_eq!(other.sequence_number(), Some(0));
+        assert_eq!(state.remote_applied_hashes.lock().unwrap().len(), 1);
+    }
 
     #[tokio::test]
     async fn clipboard_reader_retries_busy_sequence_but_consumes_invalid_images() {

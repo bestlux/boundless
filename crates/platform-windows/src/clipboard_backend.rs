@@ -112,10 +112,26 @@ impl WindowsClipboardBackend {
     }
 
     pub fn write_payload(&mut self, payload: &ClipboardPayload) -> Result<()> {
+        self.write_payload_guarded(payload, || Ok(()))
+    }
+
+    /// Check current broker/clipboard authority after decoding, while holding
+    /// OpenClipboard, immediately before the first clipboard mutation.
+    pub fn write_payload_guarded(
+        &mut self,
+        payload: &ClipboardPayload,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         core_clipboard::validate_payload(core_clipboard::ClipboardPolicy::default(), payload)?;
         match payload {
-            ClipboardPayload::Text(text) => clipboard_win::set_clipboard_string(text)
-                .map_err(|error| anyhow::anyhow!("clipboard text write failed: {error}")),
+            ClipboardPayload::Text(text) => {
+                let owner = ClipboardOwner::new()?;
+                let _clipboard = clipboard_win::Clipboard::new_attempts_for(owner.0, 3)
+                    .map_err(|error| anyhow::anyhow!("clipboard is busy: {error}"))?;
+                authorize()?;
+                clipboard_win::raw::set_string(text)
+                    .map_err(|error| anyhow::anyhow!("clipboard text write failed: {error}"))
+            }
             ClipboardPayload::Image(bytes) => {
                 let decoded = images::decode_image(bytes)?;
                 let png = if bytes.starts_with(images::PNG_SIGNATURE) {
@@ -129,6 +145,7 @@ impl WindowsClipboardBackend {
                 let owner = ClipboardOwner::new()?;
                 let _clipboard = clipboard_win::Clipboard::new_attempts_for(owner.0, 3)
                     .map_err(|error| anyhow::anyhow!("clipboard is busy: {error}"))?;
+                authorize()?;
                 clipboard_win::raw::empty()
                     .map_err(|error| anyhow::anyhow!("clipboard clear failed: {error}"))?;
                 clipboard_win::raw::set_without_clear(png_format, &png)
@@ -157,10 +174,10 @@ impl WindowsClipboardBackend {
     }
 }
 
-struct ClipboardOwner(HWND);
+pub(crate) struct ClipboardOwner(pub(crate) HWND);
 
 impl ClipboardOwner {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let window = unsafe {
             CreateWindowExW(
                 0,

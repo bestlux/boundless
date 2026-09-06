@@ -22,14 +22,20 @@ These observations qualify that installed build only. They are not acceptance re
 | Display | Interactive-session request, broker identity, lease expiry and cleanup | Integrated as `ce42868`; four daemon receipt/auth/status tests passed again in the fresh checkout; native acquire/expiry/reacquire/cleanup smoke passed in session 1 in the isolated display worktree |
 | Administrator input | Protected consent, authenticated resume, selected-session launch and revocation | Integrated as `1da5c08`; ten focused tests passed again in the fresh checkout; read-only installed-service identity and disposable MSI cleanup-table checks passed in the isolated worker |
 | Shell files | File authority, receipt policy, clipboard supersession, native drag lifecycle and cancellation | Integrated as `756fec6` with native prerequisite `3658a6d`; isolated worker passed 8 daemon, 1 tray, 10 platform tests and explicit private-desktop helper cancellation checks |
-| Integrated Windows build | Workspace format, tests, Clippy; applicable PowerShell smoke; package contracts | Pending integration |
-| Combined tray | Existing input safety, clipboard status, display acknowledgment and admin recovery tests | 146 passed, 1 opt-in benchmark ignored in the fresh checkout at `4c95090`; final shell integration still pending |
+| Integrated Windows build | Workspace format, tests, Clippy; applicable PowerShell smoke; package contracts | First combined quick gate passed 856 tests; review fixes pass workspace Clippy and 865 tests with 8 intentional opt-in skips. Final isolated quick/smoke and package checks are pending |
+| Combined tray | Existing input safety, clipboard status, display acknowledgment, admin recovery and shell/native worker tests | 150 passed, 1 opt-in benchmark ignored with review fixes in the exclusive root target |
 | Packaging scripts | Both Windows PowerShell and installed PowerShell 7 fixture hosts, including native drag helper process-count cases | Passed; the initial Codex-bundled PowerShell host failed to launch a hidden fixture child with access denied, so validation used installed PowerShell 7 and Windows PowerShell |
 | Integration diagnostics and UX | Native helper classification; saved admin choice in both themes with explicit revocation during restore/failure | Native classification and six UI cases passed in the fresh combined checkout; representative dark/light renders inspected; platform/tray all-target Clippy passed |
 
 The conflict fixture images are generated under `artifacts/desktop-workflows/ui/` when `BOUNDLESS_UI_ARTIFACT_DIR` is set. Its test also passed again in the fresh validation checkout. Fixture rendering does not open or mutate the installed application.
 
 The first worktree checks shared a Cargo target directory. That produced demonstrably mixed dependency artifacts across worktrees, so shared-cache compilation results are provisional. Each worker switched to an exclusive target, and integrated validation uses a fresh checkout with its own default target directory. Only those isolated results count toward the final gate.
+
+The [review ledger](desktop-workflows-review-2026-09-06.md) records seven fixed
+findings and the smoke-harness isolation correction. The first extended smoke
+accessed the real clipboard and input; it failed on an obsolete image-size
+expectation. Subsequent harness runs enforce memory clipboard and noop input
+backends and therefore qualify protocol/state behavior only.
 
 ## Physical acceptance on the matching package
 

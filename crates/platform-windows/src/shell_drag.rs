@@ -507,6 +507,22 @@ impl Drop for AdmissionGuard {
 }
 
 impl StaState {
+    fn changing_zones(&mut self, zones: &[EdgeDropZone]) {
+        // Capture hides the admission windows after Explorer acknowledged the
+        // handoff. Keep its retained drag and physical-release hook alive until
+        // the coordinator commits or cancels that exact operation.
+        let handed_off = self.source.as_ref().is_some_and(|source| {
+            !source.terminated
+                && matches!(
+                    source.phase,
+                    SourcePhase::HandedOff | SourcePhase::Forwarding
+                )
+        });
+        if !zones.is_empty() || !handed_off {
+            self.cancel_source("drag edges changed");
+        }
+    }
+
     fn event(&mut self, event: ShellDragEvent) -> bool {
         if self.events.try_send(event).is_err() {
             if let Some(source) = self.source.as_mut() {
@@ -1725,7 +1741,7 @@ fn run(
         while let Ok(command) = inbox.try_recv() {
             match command {
                 Command::Zones(zones) => {
-                    state.borrow_mut().cancel_source("drag edges changed");
+                    state.borrow_mut().changing_zones(&zones);
                     edges.clear();
                     match create_edges(&zones, &state) {
                         Ok(new) => edges = new,
@@ -2144,6 +2160,59 @@ mod tests {
                 OpenOptions::new().write(true).open(&path).is_err(),
                 "input callback must retain COM until the normal STA loop cleans up"
             );
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn hiding_admission_edges_preserves_handoff_until_physical_release() {
+        let directory =
+            std::env::temp_dir().join(format!("boundless-source-zones-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("fixture.txt");
+        std::fs::write(&path, b"synthetic source").unwrap();
+        for phase in [
+            SourcePhase::Preparing,
+            SourcePhase::HandedOff,
+            SourcePhase::Forwarding,
+        ] {
+            let (events, received) = mpsc::sync_channel(8);
+            let mut state = StaState {
+                source: Some(SourceSession {
+                    id: "synthetic".into(),
+                    zone_id: "right".into(),
+                    _data: file_data(&path).unwrap(),
+                    foreground: HWND::default(),
+                    foreground_process: 0,
+                    bounds: [0, 0, 2, 10],
+                    expires: Instant::now() + MAX_LIFETIME,
+                    phase,
+                    handoff_deadline: None,
+                    terminated: false,
+                }),
+                events,
+                mouse_hook: None,
+                keyboard_hook: None,
+                source_waiting: Arc::new(AtomicBool::new(true)),
+                shared: Arc::new(Mutex::new(Shared::default())),
+            };
+            state.changing_zones(&[]); // daemon activated capture and hides edges
+            if phase == SourcePhase::Preparing {
+                assert!(state.source.is_none());
+                assert!(matches!(
+                    received.try_recv().unwrap(),
+                    ShellDragEvent::SourceCancelled { .. }
+                ));
+            } else {
+                assert!(received.try_recv().is_err());
+                state.source.as_mut().unwrap().phase = SourcePhase::Forwarding;
+                state.physical_end(true);
+                assert!(matches!(
+                    received.try_recv().unwrap(),
+                    ShellDragEvent::SourceReleased { .. }
+                ));
+            }
         }
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();

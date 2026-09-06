@@ -2015,7 +2015,8 @@ pub(super) async fn transport_send_image(
     path: String,
 ) -> Result<()> {
     let image_bmp = std::fs::read(&path).with_context(|| format!("read {path}"))?;
-    validate_bmp_payload(&image_bmp).with_context(|| format!("invalid BMP payload at {path}"))?;
+    core_clipboard::validate_image_payload(&image_bmp)
+        .with_context(|| format!("invalid PNG/BMP payload at {path}"))?;
 
     let mut client = connect_control_plane(endpoint).await?;
     let response = client
@@ -2525,6 +2526,14 @@ struct UiSnapshot {
     pending_requests: Vec<UiPendingRequest>,
     anti_idle_config: UiAntiIdleConfig,
     anti_idle_status: UiAntiIdleStatus,
+    clipboard_runtime: UiClipboardRuntime,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+struct UiClipboardRuntime {
+    backend_mode: String,
+    last_status: String,
+    last_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2589,6 +2598,14 @@ pub(super) async fn ui_snapshot(endpoint: &str, start_daemon: bool) -> Result<()
     let mut control_plane = connect_control_plane(endpoint).await?;
     let snapshot = control_plane.get_ui_snapshot(Empty {}).await?.into_inner();
     let snapshot = UiSnapshot {
+        clipboard_runtime: snapshot
+            .clipboard_runtime
+            .map(|status| UiClipboardRuntime {
+                backend_mode: status.backend_mode,
+                last_status: status.last_status,
+                last_reason: status.last_reason,
+            })
+            .unwrap_or_default(),
         generated_at: snapshot.generated_at,
         daemon_online: snapshot.daemon_online,
         machine_id: snapshot.machine_id,

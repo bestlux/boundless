@@ -92,6 +92,10 @@ impl AppState {
         total_bytes: u64,
         reason: String,
     ) {
+        // Admission reserves shell receipt capacity before the file pipeline
+        // validates size/path. Return it on every terminal admission failure.
+        self.abandon_shell_file_receipt(&peer_id, &transfer_id)
+            .await;
         let now = Utc::now();
         self.push_file_transfer_record(FileTransferRecord {
             transfer_id,

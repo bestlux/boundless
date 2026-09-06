@@ -251,6 +251,9 @@ fn input_backend(
     mode: InputRuntimeMode,
     num_lock_state: Option<WindowsNumLockState>,
 ) -> Box<dyn InputBackend> {
+    if isolated_input_requested() {
+        return Box::new(NoopInputBackend);
+    }
     if mode.is_service_session_unsupported() {
         return service_session_unsupported_input_backend();
     }
@@ -277,6 +280,9 @@ fn input_backend(
 }
 
 fn input_capture_backend(state: &AppState, mode: InputRuntimeMode) -> Box<dyn InputCaptureBackend> {
+    if isolated_input_requested() {
+        return Box::new(NoopCaptureBackend);
+    }
     if mode.is_service_session_unsupported() {
         return Box::new(BrokerRelayCaptureBackend {
             relay: state.input_broker_relay(),
@@ -353,11 +359,13 @@ fn windows_interactive_input_supported(surface: &str) -> bool {
     }
 }
 
-#[cfg(not(windows))]
 struct NoopInputBackend;
 
-#[cfg(not(windows))]
 struct NoopCaptureBackend;
+
+fn isolated_input_requested() -> bool {
+    std::env::var("BOUNDLESS_INPUT_BACKEND").as_deref() == Ok("noop")
+}
 
 #[cfg(any(test, windows))]
 struct UnsupportedInteractiveInputBackend;

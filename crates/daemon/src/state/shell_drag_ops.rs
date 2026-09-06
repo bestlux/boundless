@@ -149,6 +149,7 @@ impl AppState {
         if uuid::Uuid::parse_str(id).is_err() {
             return;
         }
+        let authorization = self.input.control.authorization.read().await;
         let mut files = self.shell_files.lock().await;
         // Control frames have priority over the file stream. Cancel may arrive
         // before FileStart; retain its peer-bound tombstone to prevent restart.
@@ -175,6 +176,7 @@ impl AppState {
                 }
                 ShellDragPhase::Cancel => {
                     drop(files);
+                    drop(authorization);
                     self.cancel_shell_drag(id).await;
                 }
                 _ => {}
@@ -187,13 +189,33 @@ impl AppState {
             match phase {
                 ShellDragPhase::Alive => receipt.last_source_alive = Instant::now(),
                 ShellDragPhase::Start if receipt.drag_stage == IncomingDragStage::Prepared => {
-                    receipt.drag_stage = IncomingDragStage::StartRequested
+                    if authorization.allows_peer(peer_id)
+                        && !authorization.auto_claim_quarantined(peer_id)
+                    {
+                        receipt.input_generation = Some(authorization.generation());
+                        receipt.drag_stage = IncomingDragStage::StartRequested;
+                    } else {
+                        drop(files);
+                        drop(authorization);
+                        self.cancel_shell_drag(id).await;
+                    }
                 }
                 ShellDragPhase::Drop if receipt.drag_stage == IncomingDragStage::Active => {
-                    receipt.drag_stage = IncomingDragStage::DropRequested
+                    if !authorization.auto_claim_quarantined(peer_id)
+                        && receipt.input_generation.is_some_and(|generation| {
+                            authorization.authorizes_peer_generation(peer_id, generation)
+                        })
+                    {
+                        receipt.drag_stage = IncomingDragStage::DropRequested;
+                    } else {
+                        drop(files);
+                        drop(authorization);
+                        self.cancel_shell_drag(id).await;
+                    }
                 }
                 ShellDragPhase::Cancel => {
                     drop(files);
+                    drop(authorization);
                     self.cancel_shell_drag(id).await;
                 }
                 _ => {}
@@ -255,8 +277,11 @@ impl AppState {
                             &peer_id,
                             Path::new(&path),
                             None,
-                            Some(ShellFileDelivery::Drag),
-                            Some(id.clone()),
+                            Some(ShellFileSourceIntent {
+                                delivery: ShellFileDelivery::Drag,
+                                transfer_id: Some(id.clone()),
+                                clipboard_sequence: None,
+                            }),
                         )
                         .await
                         .is_err()
@@ -391,7 +416,7 @@ impl AppState {
     ) -> (Vec<ShellFileEdge>, Vec<ShellDragCommand>, Option<String>) {
         let allowed = enabled && self.shell_drag_allowed().await;
         let mut edges = Vec::new();
-        if allowed && self.active_input_capture_target().await.is_none() {
+        if allowed {
             for (edge, direction) in [
                 ("left", SwitchDirection::Left),
                 ("right", SwitchDirection::Right),
@@ -410,7 +435,6 @@ impl AppState {
             }
         }
         let active_capture = self.active_input_capture_target().await;
-        let owner = self.input_owner().await;
         let connected: HashSet<String> = self
             .config
             .read()
@@ -433,6 +457,7 @@ impl AppState {
             })
             .map(|record| record.transfer_id.clone())
             .collect();
+        let authorization = self.input.control.authorization.read().await;
         let mut files = self.shell_files.lock().await;
         let mut cancellations = Vec::new();
         let mut alive = None;
@@ -443,6 +468,9 @@ impl AppState {
             ) && active_capture.as_deref() != Some(&source.peer_id);
             if !allowed
                 || invalid_capture
+                || !edges
+                    .iter()
+                    .any(|edge| edge.peer_id == source.peer_id && edge.edge == source.edge)
                 || source.created_at.elapsed() >= SHELL_RECEIPT_LIFETIME
                 || !connected.contains(&source.peer_id)
                 || failed.contains(&source.id)
@@ -463,14 +491,21 @@ impl AppState {
                 || !connected.contains(&receipt.peer_id)
                 || failed.contains(id)
                 || active_capture.is_some()
-                || owner
-                    .as_ref()
-                    .is_some_and(|owner| owner != &receipt.peer_id)
+                || authorization.auto_claim_quarantined(&receipt.peer_id)
+                || match receipt.input_generation {
+                    Some(generation) => {
+                        !authorization.authorizes_peer_generation(&receipt.peer_id, generation)
+                    }
+                    None => authorization
+                        .owner()
+                        .is_some_and(|owner| owner != receipt.peer_id),
+                }
             {
                 cancellations.push(id.clone());
             }
         }
         drop(files);
+        drop(authorization);
         for id in cancellations {
             self.cancel_shell_drag(&id).await;
         }
@@ -478,6 +513,7 @@ impl AppState {
             self.send_shell_drag_control(&peer, &id, ShellDragPhase::Alive)
                 .await;
         }
+        let authorization = self.input.control.authorization.read().await;
         let mut files = self.shell_files.lock().await;
         let mut commands = files
             .cancelled_drags
@@ -504,6 +540,14 @@ impl AppState {
             if receipt.delivery != ShellFileDelivery::Drag {
                 continue;
             }
+            if authorization.auto_claim_quarantined(&receipt.peer_id)
+                || receipt.input_generation.is_some_and(|generation| {
+                    !authorization.authorizes_peer_generation(&receipt.peer_id, generation)
+                })
+            {
+                commands.push(ShellDragCommand::Cancel { id: id.clone() });
+                continue;
+            }
             if let Some(path) = &receipt.path {
                 lease = Some(id.clone());
                 match receipt.drag_stage {
@@ -524,6 +568,9 @@ impl AppState {
                 }
                 break; // exactly one native receiver drag at a time
             }
+        }
+        if active_capture.is_some() {
+            edges.clear();
         }
         (edges, commands, lease)
     }

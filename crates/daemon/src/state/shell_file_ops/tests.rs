@@ -157,6 +157,7 @@ async fn shell_drag_phase_is_peer_bound_and_requires_prepare_start_before_drop()
         state.shell_files.lock().await.receipts[&id].drag_stage,
         IncomingDragStage::Prepared
     );
+    assert!(state.claim_input_owner(&peer, false).await.unwrap());
     state
         .receive_shell_drag_control(&peer, &id, ShellDragPhase::Start)
         .await;
@@ -194,6 +195,32 @@ async fn releasing_source_during_transfer_cancels_without_input_handoff() {
         .await;
     assert!(state.shell_files.lock().await.source_drag.is_none());
     assert!(state.input_capture_target().await.is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn capture_hides_drag_edges_but_layout_change_cancels_retained_source() {
+    let (state, root, peer, _) = fixture().await;
+    state.set_layout(format!("self,{peer}")).await.unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    state.set_input_capture_target(Some(&peer)).await.unwrap();
+    state.shell_files.lock().await.source_drag = Some(OutgoingShellDrag {
+        id: id.clone(),
+        peer_id: peer.clone(),
+        edge: "right".into(),
+        stage: OutgoingDragStage::Controlling,
+        created_at: Instant::now(),
+        last_alive_sent: Instant::now(),
+    });
+    let (edges, commands, _) = state.shell_drag_projection(true).await;
+    assert!(edges.is_empty());
+    assert!(commands.iter().any(|command| matches!(command, ShellDragCommand::SourceHandedOff { id: current } if current == &id)));
+    state.set_layout(format!("{peer},self")).await.unwrap();
+    let (_, commands, _) = state.shell_drag_projection(true).await;
+    assert!(commands.iter().any(
+        |command| matches!(command, ShellDragCommand::Cancel { id: current } if current == &id)
+    ));
+    assert!(state.shell_files.lock().await.source_drag.is_none());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -251,13 +278,33 @@ async fn shell_source_uses_retained_user_handle_and_existing_transfer_policy() {
         .expect("peer");
     let path = root.join("source.txt");
     std::fs::write(&path, b"fixture file").expect("fixture file");
+    state.input_broker.accept_local_clipboard_sequence(10);
+    let superseded = state
+        .queue_file_from_path_with_delivery(
+            &peer,
+            &path,
+            None,
+            Some(ShellFileSourceIntent {
+                delivery: ShellFileDelivery::Clipboard,
+                transfer_id: None,
+                clipboard_sequence: Some(9),
+            }),
+        )
+        .await
+        .expect_err("newer clipboard must supersede a slow source open");
+    assert!(superseded.to_string().contains("newer_clipboard_preserved"));
+    assert_eq!(state.outbound_file_transfer_count().await, 0);
+    assert!(state.drain_outgoing(&peer).await.is_empty());
     let id = state
         .queue_file_from_path_with_delivery(
             &peer,
             &path,
             None,
-            Some(ShellFileDelivery::Clipboard),
-            None,
+            Some(ShellFileSourceIntent {
+                delivery: ShellFileDelivery::Clipboard,
+                transfer_id: None,
+                clipboard_sequence: None,
+            }),
         )
         .await
         .expect("source queued");
@@ -287,8 +334,11 @@ async fn shell_source_uses_retained_user_handle_and_existing_transfer_policy() {
                 &peer,
                 &path,
                 None,
-                Some(ShellFileDelivery::Clipboard),
-                None
+                Some(ShellFileSourceIntent {
+                    delivery: ShellFileDelivery::Clipboard,
+                    transfer_id: None,
+                    clipboard_sequence: None
+                })
             )
             .await
             .is_err()
@@ -468,5 +518,105 @@ async fn cancel_before_file_start_is_peer_bound_and_prevents_delayed_restart() {
         .admit_shell_file_receipt("another-peer", &id, true)
         .await
         .expect("another peer does not share cancellation scope");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn native_drag_requires_current_input_owner_and_keeps_its_generation() {
+    let (state, root, peer, _) = fixture().await;
+    state
+        .config
+        .write()
+        .await
+        .file_transfer
+        .auto_accept_trusted_peers = true;
+    for mode in ["no_owner", "quarantine", "new_generation"] {
+        let id = uuid::Uuid::new_v4().to_string();
+        state
+            .admit_shell_file_receipt(&peer, &id, true)
+            .await
+            .unwrap();
+        state
+            .shell_files
+            .lock()
+            .await
+            .receipts
+            .get_mut(&id)
+            .unwrap()
+            .drag_stage = IncomingDragStage::Prepared;
+        if mode == "quarantine" {
+            state
+                .input
+                .control
+                .authorization
+                .write()
+                .await
+                .require_explicit_handoff();
+        } else if mode == "new_generation" {
+            assert!(state.claim_input_owner(&peer, true).await.unwrap());
+        }
+        state
+            .receive_shell_drag_control(&peer, &id, ShellDragPhase::Start)
+            .await;
+        if mode == "new_generation" {
+            state
+                .process_shell_drag_events(vec![ShellDragEvent::RemoteStarted { id: id.clone() }])
+                .await;
+            state
+                .input
+                .control
+                .authorization
+                .write()
+                .await
+                .require_explicit_handoff();
+            assert!(state.claim_input_owner(&peer, true).await.unwrap());
+            state
+                .receive_shell_drag_control(&peer, &id, ShellDragPhase::Drop)
+                .await;
+        }
+        assert!(
+            !state.shell_files.lock().await.receipts.contains_key(&id),
+            "{mode} must cancel the drag"
+        );
+        let (_, commands, lease) = state.shell_drag_projection(true).await;
+        assert!(lease.is_none());
+        assert!(!commands.iter().any(|command| matches!(
+            command,
+            ShellDragCommand::StartRemote { .. } | ShellDragCommand::DropRemote { .. }
+        )));
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn rejected_file_admissions_return_clipboard_receipt_capacity_immediately() {
+    let (state, root, peer, _) = fixture().await;
+    state
+        .config
+        .write()
+        .await
+        .file_transfer
+        .auto_accept_trusted_peers = true;
+    for _ in 0..SHELL_RECEIPT_LIMIT * 2 {
+        let id = uuid::Uuid::new_v4().to_string();
+        state
+            .admit_shell_file_receipt(&peer, &id, false)
+            .await
+            .unwrap();
+        state
+            .record_incoming_file_transfer_failed(
+                id,
+                peer.clone(),
+                "oversized.txt".into(),
+                u64::MAX,
+                "invalid_total_size".into(),
+            )
+            .await;
+        assert!(state.shell_files.lock().await.receipts.is_empty());
+    }
+    state
+        .admit_shell_file_receipt("healthy-peer", &uuid::Uuid::new_v4().to_string(), false)
+        .await
+        .expect("failed starts must not consume another peer's capacity");
     let _ = std::fs::remove_dir_all(root);
 }

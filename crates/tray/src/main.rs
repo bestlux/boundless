@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod native_clipboard_job;
+#[cfg(windows)]
 mod session_display;
 
 #[cfg(not(windows))]
@@ -313,6 +315,7 @@ mod windows_app {
 
     include!("input_broker.rs");
     include!("shell_file_broker.rs");
+    use crate::native_clipboard_job::NativeClipboardJob;
 
     include!("service_recovery.rs");
 
