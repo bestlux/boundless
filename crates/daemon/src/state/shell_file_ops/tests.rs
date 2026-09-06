@@ -53,7 +53,13 @@ async fn fixture() -> (AppState, PathBuf, String, String) {
 
 #[tokio::test]
 async fn prior_native_image_write_is_reconciled_before_new_file_publication() {
-    for mode in ["retired", "already_reported", "new_user_copy", "lost_reply"] {
+    for mode in [
+        "retired",
+        "already_reported",
+        "new_user_copy",
+        "lost_reply",
+        "late_selection",
+    ] {
         let (state, root, peer, token) = fixture().await;
         state
             .config
@@ -121,6 +127,8 @@ async fn prior_native_image_write_is_reconciled_before_new_file_publication() {
                 &token,
                 ShellFileExchange {
                     clipboard_sequence: current,
+                    source_error: matches!(mode, "late_selection" | "already_reported")
+                        .then(|| "single_file_only".to_string()),
                     ..Default::default()
                 },
             )
@@ -138,14 +146,18 @@ async fn prior_native_image_write_is_reconciled_before_new_file_publication() {
                 waiting.receipt.is_none(),
                 "wait for the dispatched native operation"
             );
+            assert!(
+                !waiting.status.contains("Multiple files"),
+                "old selection cannot replace the newer remote intent"
+            );
             let submitted = (mode != "lost_reply").then_some(report);
             assert!(
                 state
                     .exchange_clipboard_broker(
                         client(),
                         &token,
-                        None,
-                        None,
+                        (mode == "late_selection").then(|| remote.payload.clone()),
+                        (mode == "late_selection").then_some(8),
                         submitted,
                         core_clipboard::ClipboardReadRejection::None,
                     )
@@ -186,14 +198,94 @@ async fn prior_native_image_write_is_reconciled_before_new_file_publication() {
                 .await
                 .is_none()
         );
-        if mode != "already_reported" {
-            assert!(
-                state.clipboard.sync.read().await.pending_replay.is_none(),
-                "retired image is never replayed"
-            );
-        }
+        assert!(
+            state.clipboard.sync.read().await.pending_replay.is_none(),
+            "neither an already-applied nor a retired image is replayed after file intent"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
+}
+
+#[tokio::test]
+async fn received_file_retires_reconnect_replay_but_allows_a_later_identical_copy() {
+    let (state, root, peer, token) = fixture().await;
+    state
+        .config
+        .write()
+        .await
+        .file_transfer
+        .auto_accept_trusted_peers = true;
+    let (code, _) = state.create_pairing_code(120).await;
+    let third = state
+        .join_peer(code, "127.0.0.1:15101".into(), Some("third".into()))
+        .await
+        .unwrap();
+    let old = ClipboardPayload::Text("older remote content".into());
+    let hash = core_clipboard::text_hash_hex("older remote content");
+    state
+        .mark_remote_clipboard_applied(&peer, &old, &hash)
+        .await;
+    assert!(
+        state
+            .schedule_pending_clipboard_replay_for_peer(&third)
+            .await
+    );
+    state.supersede_remote_clipboard_with_shell(&peer).await;
+    let id = uuid::Uuid::new_v4().to_string();
+    state
+        .admit_shell_file_receipt(&peer, &id, false)
+        .await
+        .unwrap();
+    state
+        .complete_shell_file_receipt(&peer, &id, &root.join("received.txt"))
+        .await;
+    state
+        .exchange_shell_file_broker(
+            client(),
+            &token,
+            ShellFileExchange {
+                clipboard_sequence: 8,
+                receipt_report: Some(app_services::shell_files::ShellFileReceiptReport {
+                    transfer_id: id,
+                    applied: true,
+                    applied_sequence: Some(8),
+                    reason: String::new(),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    state.set_peer_connected(&third, true).await.unwrap();
+    assert!(
+        !state
+            .schedule_pending_clipboard_replay_for_peer(&third)
+            .await
+    );
+    assert!(state.drain_outgoing(&third).await.is_empty());
+    let copied = state
+        .exchange_clipboard_broker(
+            client(),
+            &token,
+            Some(old),
+            Some(9),
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
+        .await;
+    assert_eq!(
+        copied.local_payload_disposition,
+        ClipboardBrokerLocalPayloadDisposition::Accepted
+    );
+    assert!(
+        state
+            .drain_outgoing(&peer)
+            .await
+            .iter()
+            .any(|payload| matches!(payload,
+        OutboundPayload::ClipboardText { text } if text == "older remote content"))
+    );
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]

@@ -83,3 +83,21 @@ launch with Access denied. Defender Operational events 1116/1117 at 14:16 and
 PowerShell monitor command. This is a real packaging gate failure; Defender
 was not disabled or excluded. A transparent helper-launch correction is being
 prepared and must pass the same checks before the package is ready.
+
+## Round 3
+
+Two fresh reviewers inspected `git diff 69c4fa9 c9c3ba1`, concentrating on the
+second-round corrections and their callers. This reaches the three-round cap;
+the corrections below receive root verification rather than another Rust round.
+
+| ID | Priority | Finding and evidence at reviewed revision | Disposition |
+| --- | --- | --- | --- |
+| R3-1 | P2 | A cached source/error observation at the pre-write sequence can still clear the retired native identity because the shell and accepted-local counters differ. `clipboard_ops.rs:253-274`. This is a two-PC ordering case. | Fixed: pin the shell source baseline when receiving remote file intent and advancing native write provenance; reject source side effects and late source-open completion at or before that baseline. Native recapture is also checked after apply-report reconciliation. The delayed unsupported-selection case passes. |
+| R3-2 | P2 | A received file leaves the previous ordinary replay snapshot intact; a third peer reconnecting can receive the old image after file publication. `clipboard_ops.rs:279-292`. The reported remote-image scenario requires a third peer because its source is excluded from replay. | Fixed: file intent retires ordinary replay, queued cursors and stale echo/observation bookkeeping. A reconnect regression and a deliberate later copy of identical content both pass. |
+| R3-3 | P2 | An RPC timeout discards a native file write that completed during the wait, causing a retry against its old clipboard sequence. `shell_file_broker.rs:345-359`. | Fixed: revoke pending authority on RPC failure while retaining the worker handle and publication identity through actual completion. Completed success remains reportable; pending revoked work cannot publish. Both completion orders pass. |
+
+Focused final corrections passed all 14 shell-file tests and all 3 native-job
+tests. The final Rust patch passed 871 workspace tests with 8 intentional opt-in
+skips, workspace all-target Clippy with warnings denied, and formatting in the
+exclusive root target. All 14 findings across three rounds are fixed; there was
+no fourth Rust review, so this record does not claim clean-review convergence.

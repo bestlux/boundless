@@ -18,6 +18,7 @@ pub(super) struct ShellFileSourceIntent {
 pub(super) struct ShellFileState {
     broker_token: String,
     clipboard_sequence: Option<u64>,
+    remote_clipboard_baseline: Option<u64>,
     attempted_targets: HashSet<String>,
     receipts: HashMap<String, PendingShellReceipt>,
     status: String,
@@ -43,6 +44,18 @@ struct PendingShellReceipt {
 include!("shell_drag_ops.rs");
 
 impl AppState {
+    pub(super) async fn shell_source_sequence_is_current(&self, sequence: u64) -> bool {
+        self.shell_files
+            .lock()
+            .await
+            .accepts_source_sequence(sequence)
+    }
+
+    pub(super) async fn pin_shell_source_before_remote_intent(&self) {
+        let mut files = self.shell_files.lock().await;
+        files.remote_clipboard_baseline = files.clipboard_sequence;
+    }
+
     pub(super) async fn advance_shell_receipts_after_prior_clipboard_write(
         &self,
         peer_id: &str,
@@ -50,6 +63,7 @@ impl AppState {
         after: u64,
     ) {
         let mut files = self.shell_files.lock().await;
+        files.remote_clipboard_baseline = Some(after);
         if files.clipboard_sequence == Some(before) {
             files.clipboard_sequence = Some(after);
             files.attempted_targets.clear();
@@ -240,7 +254,7 @@ impl AppState {
         &self,
         verified_client: Option<InputBrokerClientIdentity>,
         broker_token: &str,
-        exchange: ShellFileExchange,
+        mut exchange: ShellFileExchange,
     ) -> Result<ShellFileExchangeReply> {
         if self
             .input_broker_client_rejection(&verified_client)
@@ -299,6 +313,10 @@ impl AppState {
             };
         }
         files.native_available = exchange.native_available;
+        if !files.accepts_source_sequence(exchange.clipboard_sequence) {
+            exchange.source_path = None;
+            exchange.source_error = None;
+        }
         if files.clipboard_sequence.is_none_or(|previous| {
             let delta = (exchange.clipboard_sequence as u32).wrapping_sub(previous as u32);
             delta != 0 && delta < (1 << 31)
@@ -477,6 +495,19 @@ impl AppState {
             drag_commands,
             remote_drag_lease,
         })
+    }
+}
+
+impl ShellFileState {
+    fn accepts_source_sequence(&self, sequence: u64) -> bool {
+        let current = self
+            .clipboard_sequence
+            .is_none_or(|previous| (sequence as u32).wrapping_sub(previous as u32) < (1 << 31));
+        let after_remote = self.remote_clipboard_baseline.is_none_or(|baseline| {
+            let delta = (sequence as u32).wrapping_sub(baseline as u32);
+            delta != 0 && delta < (1 << 31)
+        });
+        current && after_remote
     }
 }
 

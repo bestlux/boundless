@@ -252,6 +252,9 @@ fn remove_oldest_coalescible_outgoing_input(queue: &mut VecDeque<OutboundPayload
 impl AppState {
     pub(super) async fn observe_local_shell_clipboard(&self, sequence: u64) {
         let _observation = self.clipboard.observation.lock().await;
+        if !self.shell_source_sequence_is_current(sequence).await {
+            return;
+        }
         if !self.input_broker.accept_local_clipboard_sequence(sequence) {
             return;
         }
@@ -277,7 +280,20 @@ impl AppState {
     }
 
     pub(crate) async fn supersede_remote_clipboard_with_shell(&self, peer_id: &str) {
+        let _observation = self.clipboard.observation.lock().await;
+        let peers = self.connected_peer_ids().await;
         let mut sync = self.clipboard.sync.write().await;
+        self.pin_shell_source_before_remote_intent().await;
+        if let Some(previous) = sync.pending_replay.take() {
+            for peer in peers.into_iter().chain(previous.inflight_peer_ids) {
+                sync.obsolete_inflight_replay_hashes_by_peer
+                    .entry(peer)
+                    .or_default()
+                    .insert(previous.hash.clone());
+            }
+        }
+        sync.last_observed_hash = None;
+        sync.suppress_echo_hash = None;
         sync.pending_remote.retain(|item| item.peer_id != peer_id);
         if sync
             .broker_inflight_remote
@@ -290,6 +306,8 @@ impl AppState {
                 .expect("matched inflight");
             sync.retired_broker_apply = Some((item.peer_id, item.hash));
         }
+        drop(sync);
+        self.prune_stale_outgoing_clipboard_payloads().await;
     }
 
     pub(super) async fn discard_unreported_retired_clipboard_apply(&self) {
@@ -871,7 +889,10 @@ impl AppState {
                         )
                         .await;
                     }
-                    sync.suppress_echo_hash = Some(hash.to_string());
+                    // Native sequence provenance suppresses this older local
+                    // recapture; it must not leave a token that hides a later
+                    // deliberate copy of the same image after the file.
+                    sync.suppress_echo_hash = None;
                 }
                 sync.retired_broker_apply = None;
                 // Never replay or retry an ordinary value superseded by a file.
@@ -1072,6 +1093,11 @@ impl AppState {
             self.input_broker
                 .local_clipboard_sequence_is_obsolete(sequence)
         }) {
+            anyhow::bail!("newer_clipboard_preserved");
+        }
+        if let Some(sequence) = source_sequence
+            && !self.shell_source_sequence_is_current(sequence).await
+        {
             anyhow::bail!("newer_clipboard_preserved");
         }
         self.record_outgoing_file_transfer_queued(outgoing_projection(total_bytes))

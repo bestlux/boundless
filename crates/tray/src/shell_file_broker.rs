@@ -278,7 +278,7 @@ async fn shell_file_broker_loop(mut client: ControlPlaneServiceClient<Channel>, 
             drop(service.take());
         }
         if let Some(job) = clipboard_job.as_mut() {
-            let completed = match job.poll() {
+            let completed = match job.poll_completed() {
                 Ok(None) => None,
                 Ok(Some(value)) => Some(value),
                 Err(error) => Some(ShellClipboardResult::Published(Err(error))),
@@ -346,15 +346,13 @@ async fn shell_file_broker_loop(mut client: ControlPlaneServiceClient<Channel>, 
             Ok(Ok(reply)) => match serde_json::from_str(&reply.into_inner().exchange_json) {
                 Ok(reply) => reply,
                 Err(_) => {
-                    clipboard_job = None;
-                    publishing_id = None;
+                    if let Some(job) = &clipboard_job { job.revoke(); }
                     set_shell_file_status("File sharing response unavailable.");
                     continue;
                 }
             },
             _ => {
-                clipboard_job = None;
-                publishing_id = None;
+                if let Some(job) = &clipboard_job { job.revoke(); }
                 set_shell_file_status("File sharing is reconnecting.");
                 continue;
             }

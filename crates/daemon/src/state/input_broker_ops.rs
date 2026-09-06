@@ -572,10 +572,6 @@ impl AppState {
         }
 
         let _observation = self.clipboard.observation.lock().await;
-        let obsolete_local = local_sequence.is_some_and(|sequence| {
-            self.input_broker
-                .local_clipboard_sequence_is_obsolete(sequence)
-        });
         if local_read_status != core_clipboard::ClipboardReadRejection::None {
             self.set_clipboard_status("rejected", local_read_status.reason())
                 .await;
@@ -616,6 +612,13 @@ impl AppState {
             self.discard_unreported_retired_clipboard_apply().await;
         }
 
+        let obsolete_local = if let Some(sequence) = local_sequence {
+            self.input_broker
+                .local_clipboard_sequence_is_obsolete(sequence)
+                || !self.shell_source_sequence_is_current(sequence).await
+        } else {
+            false
+        };
         let mut message = String::new();
         let (local_payload_disposition, local_update_supersedes_remote) =
             match (local_payload, local_sequence) {

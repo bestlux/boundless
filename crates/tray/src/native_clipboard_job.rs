@@ -78,12 +78,21 @@ impl<T: Send + 'static> NativeClipboardJob<T> {
     }
 
     pub(crate) fn poll(&mut self) -> Result<Option<T>> {
+        let completed = self.poll_completed()?;
+        if completed.is_none() {
+            self.authority.check()?;
+        }
+        Ok(completed)
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.authority.live.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn poll_completed(&mut self) -> Result<Option<T>> {
         match self.result.try_recv() {
             Ok(value) => Ok(Some(value)),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                self.authority.check()?;
-                Ok(None)
-            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                 bail!("clipboard_worker_stopped")
             }
@@ -101,6 +110,46 @@ impl<T> Drop for NativeClipboardJob<T> {
 #[cfg(test)]
 mod native_clipboard_job_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rpc_failure_revokes_pending_work_without_losing_a_committed_publication() {
+        for committed_before_timeout in [true, false] {
+            let slot = Arc::new(AtomicBool::new(false));
+            let (unblock, blocked) = std::sync::mpsc::channel();
+            let (committed, completion) = tokio::sync::oneshot::channel();
+            let mut job = NativeClipboardJob::start_in(slot.clone(), move |authority| {
+                blocked.recv().unwrap();
+                let applied = authority.check().is_ok();
+                let _ = committed.send(());
+                applied
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(job.poll_completed().unwrap(), None);
+            if committed_before_timeout {
+                unblock.send(()).unwrap();
+                completion.await.unwrap();
+            }
+            // Same transition as the shell RPC timeout: revoke authority but
+            // retain the result handle and publication identity for reporting.
+            job.revoke();
+            if !committed_before_timeout {
+                assert_eq!(job.poll_completed().unwrap(), None);
+                unblock.send(()).unwrap();
+            }
+            let applied = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if let Some(applied) = job.poll_completed().unwrap() {
+                        break applied;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(applied, committed_before_timeout);
+        }
+    }
 
     #[tokio::test]
     async fn completed_publication_survives_a_delayed_result_poll() {
