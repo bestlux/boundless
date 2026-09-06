@@ -3754,7 +3754,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hello_handler_rejects_protocol_4_3_before_clipboard_flow_control() {
+    async fn hello_handler_rejects_protocol_4_5_before_desktop_workflows() {
         let (state, peer_id, root) = state_with_peer_for_queue_test().await;
         let mut remote_protocol = None;
         let mut outbound_transfer_flow = std::collections::HashMap::new();
@@ -3770,7 +3770,7 @@ mod tests {
             peer_id.clone(),
             ProtocolVersion {
                 major: 4,
-                minor: 3,
+                minor: 5,
                 patch: 0,
             },
             &mut remote_protocol,
@@ -3779,14 +3779,14 @@ mod tests {
             &mut frame_buffer,
         )
         .await
-        .expect("reject protocol 4.2 hello");
+        .expect("reject protocol 4.5 hello");
 
         assert!(matches!(handling, HelloHandling::TerminateSession));
         assert!(remote_protocol.is_none());
         assert!(matches!(
             decode_written_frames(&writer.bytes).as_slice(),
             [WireMessage::Error { message }]
-                if message.contains("remote=4.3.0") && message.contains(&format!("expected={PROTOCOL_CURRENT}"))
+                if message.contains("remote=4.5.0") && message.contains(&format!("expected={PROTOCOL_CURRENT}"))
         ));
 
         let _ = std::fs::remove_dir_all(root);
