@@ -13,6 +13,7 @@ pub(super) fn test_app() -> DashboardApp {
         snapshot: UiSnapshot::default(),
         task_runner: DashboardTaskRunner::recording(),
         snapshot_error: None,
+        input_conflict: Ok(false),
         pending_peer_removal: None,
         support_status: None,
         input_pause_requested: false,

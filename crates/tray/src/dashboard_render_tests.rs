@@ -539,6 +539,26 @@ fn dashboard_navigation_works_through_real_pointer_input() {
 }
 
 #[test]
+fn mouse_without_borders_warning_remains_visible_and_clears_after_exit() {
+    for (name, light) in [("input_conflict_dark", false), ("input_conflict_light", true)] {
+        let mut harness = DashboardHarness::new(connected_snapshot(), Tab::Status, [800, 600]);
+        if light {
+            harness.context.set_visuals(egui::Visuals::light());
+        }
+        harness.app.apply_app_msg(AppMsg::InputConflictUpdated(Ok(true)));
+        harness.settle();
+        harness.assert_text("Mouse Without Borders is also running");
+        harness.save_if_requested(name);
+        harness.click("Sharing");
+        harness.assert_text("Mouse Without Borders is also running");
+        harness.app.apply_app_msg(AppMsg::InputConflictUpdated(Ok(false)));
+        harness.settle();
+        assert!(!harness.text.iter().any(|(text, _)| text.contains("Mouse Without Borders is also running")));
+        assert!(harness.app.task_runner.recorded_commands().is_empty());
+    }
+}
+
+#[test]
 fn dashboard_density_fixtures_use_scaled_font_atlas_and_logical_input() {
     for (name, density) in [("paired_scaled_150", 1.5), ("paired_scaled_200", 2.0)] {
         let mut harness = DashboardHarness::new(connected_snapshot(), Tab::Status, [800, 600]);

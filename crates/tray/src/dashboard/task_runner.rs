@@ -244,6 +244,28 @@ impl DashboardTaskRunner {
         });
     }
 
+    pub(super) fn spawn_input_conflict_watch(
+        tx: Sender<AppMsg>,
+        egui_ctx: egui::Context,
+        exit_requested: Arc<AtomicBool>,
+    ) {
+        Self::spawn(move || {
+            let mut previous = None;
+            while !exit_requested.load(Ordering::SeqCst) {
+                let status = platform_windows::input_conflicts::mouse_without_borders_running()
+                    .map_err(|_| ());
+                if previous != Some(status) {
+                    if tx.send(AppMsg::InputConflictUpdated(status)).is_err() {
+                        break;
+                    }
+                    previous = Some(status);
+                    egui_ctx.request_repaint();
+                }
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+    }
+
     pub(super) fn spawn_snapshot_watch(
         app_ctx: Arc<AppContext>,
         tx: Sender<AppMsg>,
