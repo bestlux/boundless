@@ -1215,31 +1215,36 @@ struct RemoteSource {
     id: String,
 }
 
+impl RemoteSource {
+    fn native_callback_decision(&self, escape: bool) -> Decision {
+        let mut shared = lock(&self.shared);
+        let shutdown = shared.shutdown;
+        let Some(remote) = shared.remote.as_mut().filter(|remote| remote.id == self.id) else {
+            return Decision::Cancel;
+        };
+        let decision = remote.decision(Instant::now(), escape, shutdown);
+        if decision == Decision::Continue && remote.authorized && !remote.released {
+            remote.started = true;
+        }
+        decision
+    }
+}
+
 #[allow(non_snake_case)]
 impl IDropSource_Impl for RemoteSource_Impl {
     fn QueryContinueDrag(&self, escape: BOOL, _native_keys: MODIFIERKEYS_FLAGS) -> HRESULT {
-        let mut shared = lock(&self.shared);
-        if !shared.shutdown
-            && let Some(remote) = shared
-                .remote
-                .as_mut()
-                .filter(|remote| remote.id == self.id && remote.authorized && !remote.cancelled)
-        {
-            remote.started = true;
-        }
-        let decision = shared
-            .remote
-            .as_ref()
-            .filter(|remote| remote.id == self.id)
-            .map(|remote| remote.decision(Instant::now(), escape.as_bool(), shared.shutdown))
-            .unwrap_or(Decision::Cancel);
-        match decision {
+        match self.native_callback_decision(escape.as_bool()) {
             Decision::Continue => S_OK,
             Decision::Drop => DRAGDROP_S_DROP,
             Decision::Cancel => DRAGDROP_S_CANCEL,
         }
     }
     fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
+        // Initial feedback also proves that the native loop is running. Do not
+        // require another button/key transition while the source is withholding
+        // input until Started. Feedback remains valid over a non-drop target and
+        // never authorizes a physical release.
+        self.native_callback_decision(false);
         DRAGDROP_S_USEDEFAULTCURSORS
     }
 }
@@ -1514,6 +1519,14 @@ fn receiver_helper() -> Result<()> {
     }
     .into();
     let mut effect = DROPEFFECT_NONE;
+    // This helper starts from a private control pipe, not a mouse-message
+    // handler. OLE can wait for its first mouse message before calling either
+    // IDropSource callback. Wake only this thread's queue so Started does not
+    // depend on the remote input that the source is still withholding. This
+    // changes neither the global cursor/button state nor physical-drop authority.
+    unsafe {
+        PostThreadMessageW(thread_id, WM_MOUSEMOVE, WPARAM(0), LPARAM(0))?;
+    }
     let result = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
     let outcome = if result == DRAGDROP_S_DROP && effect == DROPEFFECT_COPY {
         RemoteDragOutcome::Dropped
@@ -2244,6 +2257,103 @@ mod tests {
                 DRAGDROP_S_CANCEL
             );
         }
+    }
+
+    #[test]
+    fn native_feedback_acknowledges_drag_start_without_an_input_change() {
+        // DoDragDrop reports its initial target/cursor through GiveFeedback.
+        // QueryContinueDrag is driven by keyboard/button changes, which the
+        // source PC withholds until this receiver acknowledges native startup.
+        for effect in [DROPEFFECT_COPY, DROPEFFECT_NONE] {
+            let mut remote = authority();
+            remote.started = false;
+            let id = remote.id.clone();
+            let shared = Arc::new(Mutex::new(Shared {
+                shutdown: false,
+                source_probe: None,
+                remote: Some(remote),
+            }));
+            let source: IDropSource = RemoteSource {
+                shared: shared.clone(),
+                id,
+            }
+            .into();
+            assert_eq!(
+                unsafe { source.GiveFeedback(effect) },
+                DRAGDROP_S_USEDEFAULTCURSORS
+            );
+            assert!(
+                lock(&shared).remote.as_ref().unwrap().started,
+                "native feedback must unblock the source before another input event"
+            );
+            // Feedback acknowledges a running COPY drag, never a physical drop.
+            assert_eq!(
+                unsafe { source.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)) },
+                S_OK
+            );
+        }
+    }
+
+    #[test]
+    fn native_start_feedback_preserves_session_lease_and_release_authority() {
+        for denied in [
+            "not_authorized",
+            "stale_session",
+            "lease_expired",
+            "lifetime_expired",
+            "cancelled",
+            "shutdown",
+            "released_before_start",
+        ] {
+            let mut remote = authority();
+            remote.started = false;
+            let id = if denied == "stale_session" {
+                "stale-session".into()
+            } else {
+                remote.id.clone()
+            };
+            match denied {
+                "not_authorized" => remote.authorized = false,
+                "lease_expired" => remote.lease = Instant::now(),
+                "lifetime_expired" => remote.expires = Instant::now(),
+                "cancelled" => remote.cancelled = true,
+                "released_before_start" => remote.released = true,
+                _ => {}
+            }
+            let shared = Arc::new(Mutex::new(Shared {
+                shutdown: denied == "shutdown",
+                source_probe: None,
+                remote: Some(remote),
+            }));
+            let source: IDropSource = RemoteSource {
+                shared: shared.clone(),
+                id,
+            }
+            .into();
+            let _ = unsafe { source.GiveFeedback(DROPEFFECT_COPY) };
+            assert!(
+                !lock(&shared).remote.as_ref().unwrap().started,
+                "native feedback must not restore {denied} authority"
+            );
+        }
+
+        let mut remote = authority();
+        remote.started = false;
+        let shared = Arc::new(Mutex::new(Shared {
+            shutdown: false,
+            source_probe: None,
+            remote: Some(remote),
+        }));
+        let source: IDropSource = RemoteSource {
+            shared: shared.clone(),
+            id: "session-a".into(),
+        }
+        .into();
+        assert_eq!(
+            unsafe { source.QueryContinueDrag(true, MK_LBUTTON) },
+            DRAGDROP_S_CANCEL
+        );
+        assert!(!lock(&shared).remote.as_ref().unwrap().started);
     }
 
     #[test]
