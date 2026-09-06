@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use std::path::PathBuf;
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, HWND, INVALID_HANDLE_VALUE, LPARAM,
+        CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, FILETIME, HWND, INVALID_HANDLE_VALUE,
+        LPARAM,
     },
     System::{
         ApplicationInstallationAndServicing::{
@@ -14,10 +15,14 @@ use windows_sys::Win32::{
             TH32CS_SNAPPROCESS,
         },
         RemoteDesktop::ProcessIdToSessionId,
-        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+        Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
     },
     UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL,
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId, SMTO_ABORTIFHUNG,
+        SendMessageTimeoutW, WM_NULL,
     },
 };
 
@@ -135,29 +140,118 @@ fn tray_snapshot(expected_path: &std::path::Path) -> Result<(usize, bool, bool)>
             && unsafe { ProcessIdToSessionId(entry.th32ProcessID, &mut process_session) } != 0
             && process_session == session_id
         {
-            matches.push((entry.th32ProcessID, process_path(entry.th32ProcessID)));
+            let (path, created) = process_metadata(entry.th32ProcessID);
+            matches.push(TrayProcess {
+                id: entry.th32ProcessID,
+                parent_id: entry.th32ParentProcessID,
+                path,
+                created,
+                receiver_window: process_has_receiver_window(entry.th32ProcessID),
+            });
         }
         has_entry = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
     }
-    let path_matches = matches.len() == 1
-        && matches[0]
-            .1
+    // The bounded OLE receiver is the tray executable in a separate child process.
+    // Keep unknown roles and orphans visible as duplicates; only exclude an exact
+    // same-image child of a currently live main tray from dashboard cardinality.
+    let main_trays: Vec<_> = matches
+        .iter()
+        .filter(|process| !is_owned_shell_drag_receiver(process, &matches))
+        .collect();
+    let path_matches = main_trays.len() == 1
+        && !main_trays[0].receiver_window
+        && main_trays[0]
+            .path
             .as_ref()
             .is_some_and(|path| paths_equal(path, expected_path));
-    let responding = matches.len() == 1 && process_has_responsive_window(matches[0].0);
-    Ok((matches.len(), path_matches, responding))
+    let responding = main_trays.len() == 1
+        && !main_trays[0].receiver_window
+        && process_has_responsive_window(main_trays[0].id);
+    Ok((main_trays.len(), path_matches, responding))
 }
 
-fn process_path(process_id: u32) -> Option<PathBuf> {
+#[derive(Clone)]
+struct TrayProcess {
+    id: u32,
+    parent_id: u32,
+    path: Option<PathBuf>,
+    created: Option<u64>,
+    receiver_window: bool,
+}
+
+fn is_owned_shell_drag_receiver(process: &TrayProcess, processes: &[TrayProcess]) -> bool {
+    process.receiver_window
+        && processes.iter().any(|parent| {
+            parent.id == process.parent_id
+                && parent.id != process.id
+                && !parent.receiver_window
+                && parent
+                    .path
+                    .as_ref()
+                    .zip(process.path.as_ref())
+                    .is_some_and(|(parent, child)| paths_equal(parent, child))
+                && parent
+                    .created
+                    .zip(process.created)
+                    .is_some_and(|(parent, child)| parent <= child)
+        })
+}
+
+fn process_metadata(process_id: u32) -> (Option<PathBuf>, Option<u64>) {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
     if process.is_null() {
-        return None;
+        return (None, None);
     }
     let process = OwnedHandle(process);
     let mut buffer = vec![0_u16; 32_768];
     let mut length = buffer.len() as u32;
-    (unsafe { QueryFullProcessImageNameW(process.0, 0, buffer.as_mut_ptr(), &mut length) } != 0)
-        .then(|| PathBuf::from(String::from_utf16_lossy(&buffer[..length as usize])))
+    let path =
+        (unsafe { QueryFullProcessImageNameW(process.0, 0, buffer.as_mut_ptr(), &mut length) }
+            != 0)
+            .then(|| PathBuf::from(String::from_utf16_lossy(&buffer[..length as usize])));
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let created =
+        (unsafe { GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user) }
+            != 0)
+            .then_some(
+                (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
+            );
+    (path, created)
+}
+
+fn process_has_receiver_window(process_id: u32) -> bool {
+    let mut probe = WindowProbe {
+        process_id,
+        responsive: false,
+    };
+    unsafe {
+        EnumWindows(
+            Some(probe_receiver_window),
+            (&mut probe as *mut WindowProbe) as LPARAM,
+        );
+    }
+    probe.responsive
+}
+
+unsafe extern "system" fn probe_receiver_window(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let probe = unsafe { &mut *(lparam as *mut WindowProbe) };
+    let mut process_id = 0_u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut process_id) };
+    if process_id == probe.process_id {
+        let mut class = [0_u16; 128];
+        let length = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        if length > 0
+            && String::from_utf16_lossy(&class[..length as usize])
+                == crate::shell_drag::RECEIVER_WINDOW_CLASS
+        {
+            probe.responsive = true;
+            return 0;
+        }
+    }
+    1
 }
 
 struct WindowProbe {
@@ -226,6 +320,67 @@ fn from_wide_null(value: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receiver_count_exemption_requires_role_live_parent_path_and_creation_order() {
+        let parent = TrayProcess {
+            id: 10,
+            parent_id: 1,
+            path: Some(PathBuf::from(
+                r"C:\Program Files\Boundless\boundlesstray.exe",
+            )),
+            created: Some(100),
+            receiver_window: false,
+        };
+        let child = TrayProcess {
+            id: 11,
+            parent_id: 10,
+            path: parent.path.clone(),
+            created: Some(200),
+            receiver_window: true,
+        };
+        let processes = [parent.clone(), child.clone()];
+        assert!(is_owned_shell_drag_receiver(&child, &processes));
+        assert!(!is_owned_shell_drag_receiver(&parent, &processes));
+        assert!(!is_owned_shell_drag_receiver(&child, &[]));
+        let invalid = [
+            TrayProcess {
+                parent_id: 99,
+                ..child.clone()
+            },
+            TrayProcess {
+                path: Some(PathBuf::from(r"C:\Portable\boundlesstray.exe")),
+                ..child.clone()
+            },
+            TrayProcess {
+                path: None,
+                ..child.clone()
+            },
+            TrayProcess {
+                created: Some(99),
+                ..child.clone()
+            },
+            TrayProcess {
+                created: None,
+                ..child.clone()
+            },
+            TrayProcess {
+                receiver_window: false,
+                ..child.clone()
+            },
+        ];
+        for process in invalid {
+            assert!(!is_owned_shell_drag_receiver(&process, &processes));
+        }
+        let invalid_parent = TrayProcess {
+            receiver_window: true,
+            ..parent
+        };
+        assert!(!is_owned_shell_drag_receiver(
+            &child,
+            &[invalid_parent, child.clone()]
+        ));
+    }
 
     #[test]
     fn path_comparison_is_exact_and_case_insensitive() {

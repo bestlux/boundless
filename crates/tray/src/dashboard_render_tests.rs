@@ -545,6 +545,52 @@ fn administrator_control_is_visible_and_only_reports_cleanup_when_blocked() {
 }
 
 #[test]
+fn saved_administrator_choice_is_visible_and_can_be_revoked_while_restoring() {
+    use platform_windows::elevated_input::InputInjectorState;
+
+    for (name, state, resuming) in [
+        ("restoring", InputInjectorState::Off, true),
+        ("ready", InputInjectorState::ReadyPendingIdle, false),
+        ("unavailable", InputInjectorState::Unavailable, false),
+    ] {
+        for light in [false, true] {
+            let mut snapshot = connected_snapshot();
+            snapshot.input_runtime.capture_backend_mode = "user_session_broker".to_string();
+            snapshot.input_runtime.lock_supported = true;
+            let mut harness = DashboardHarness::new(snapshot, Tab::Settings, [1100, 1800]);
+            if light {
+                harness.context.set_visuals(egui::Visuals::light());
+            }
+            let (commands, receiver) = std::sync::mpsc::channel();
+            harness.app.elevated_input_controller = Some(ElevatedInputController {
+                inner: std::sync::Arc::new(ElevatedInputControllerInner {
+                    commands,
+                    status: std::sync::Arc::new(std::sync::Mutex::new(ElevatedInputControllerStatus {
+                        state,
+                        persistent_enabled: true,
+                        resuming,
+                        ..ElevatedInputControllerStatus::default()
+                    })),
+                    worker: std::sync::Mutex::new(None),
+                    worker_done: std::sync::Mutex::new(None),
+                }),
+            });
+            harness.settle();
+            harness.assert_text(if resuming {
+                "Restoring administrator-app control from your saved choice"
+            } else {
+                "Administrator-app control is enabled for future sign-ins"
+            });
+            assert!(receiver.try_recv().is_err(), "rendering must not request elevation");
+            harness.save_if_requested(&format!("administrator_saved_{name}_{}", if light { "light" } else { "dark" }));
+            harness.click("Disable administrator-app control");
+            assert!(matches!(receiver.try_recv(), Ok(ElevatedInputControllerCommand::Revoke)));
+            assert!(receiver.try_recv().is_err(), "one click must request revocation exactly once");
+        }
+    }
+}
+
+#[test]
 fn dashboard_navigation_works_through_real_pointer_input() {
     let mut harness = DashboardHarness::new(connected_snapshot(), Tab::Status, [1100, 800]);
     for (label, expected_tab) in [

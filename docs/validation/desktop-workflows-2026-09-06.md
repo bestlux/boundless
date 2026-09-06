@@ -18,11 +18,14 @@ These observations qualify that installed build only. They are not acceptance re
 | Conflict warning | Offscreen dashboard render at 800×600, dark/light themes; persists on Sharing and clears after a process-exit status update; no recorded application commands | Passed on `76d4876`; inspected generated PNGs |
 | Conflict warning | `cargo clippy --locked -p boundless-tray --all-targets -- -D warnings` | Passed on `76d4876` |
 | Protocol migration | Known local protocol migration, including 4.5.0 → 4.6.0; old-peer rejection, canonical acceptance and service-mode migration | Six tests passed in the fresh validation checkout at `908766c` |
-| Images | Bounded encoding/decoding, format selection, publication and failure reporting | Pending integration |
+| Images | Bounded encoding/decoding, format selection, publication and failure reporting | Integrated as `4c95090`; isolated worker checks passed (16 core, 4 IPC, 51 daemon, 6 tray tests, GDI channel/alpha fixture and memory profiles); actual clipboard publication remains unverified |
 | Display | Interactive-session request, broker identity, lease expiry and cleanup | Integrated as `ce42868`; four daemon receipt/auth/status tests passed again in the fresh checkout; native acquire/expiry/reacquire/cleanup smoke passed in session 1 in the isolated display worktree |
-| Administrator input | Protected consent, authenticated resume, selected-session launch and revocation | Pending integration |
-| Shell files | File authority, receipt policy, clipboard supersession, native drag lifecycle and cancellation | Pending integration |
+| Administrator input | Protected consent, authenticated resume, selected-session launch and revocation | Integrated as `1da5c08`; ten focused tests passed again in the fresh checkout; read-only installed-service identity and disposable MSI cleanup-table checks passed in the isolated worker |
+| Shell files | File authority, receipt policy, clipboard supersession, native drag lifecycle and cancellation | Integrated as `756fec6` with native prerequisite `3658a6d`; isolated worker passed 8 daemon, 1 tray, 10 platform tests and explicit private-desktop helper cancellation checks |
 | Integrated Windows build | Workspace format, tests, Clippy; applicable PowerShell smoke; package contracts | Pending integration |
+| Combined tray | Existing input safety, clipboard status, display acknowledgment and admin recovery tests | 146 passed, 1 opt-in benchmark ignored in the fresh checkout at `4c95090`; final shell integration still pending |
+| Packaging scripts | Both Windows PowerShell and installed PowerShell 7 fixture hosts, including native drag helper process-count cases | Passed; the initial Codex-bundled PowerShell host failed to launch a hidden fixture child with access denied, so validation used installed PowerShell 7 and Windows PowerShell |
+| Integration diagnostics and UX | Native helper classification; saved admin choice in both themes with explicit revocation during restore/failure | Native classification and six UI cases passed in the fresh combined checkout; representative dark/light renders inspected; platform/tray all-target Clippy passed |
 
 The conflict fixture images are generated under `artifacts/desktop-workflows/ui/` when `BOUNDLESS_UI_ARTIFACT_DIR` is set. Its test also passed again in the fresh validation checkout. Fixture rendering does not open or mutate the installed application.
 

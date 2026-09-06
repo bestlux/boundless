@@ -57,9 +57,25 @@ Related design notes:
 - Header and payload offsets survive cancellation. A reader future runs alongside the session reactor even while a branch awaits egress; its mailbox is bounded by 2 MiB of payloads and 256 frames, plus one frame being assembled. The reader shares the session lifetime rather than spawning a detached task.
 - Startup bulk is deterministic and bounded: the transport initiator sends at most one ordinary four-payload bulk batch, hands the turn to the acceptor with `StartupSyncComplete`, and waits for the return marker before normal bulk ticks drain the remainder.
 - Non-canonical protocol peers are rejected at handshake and guarded again in outbound send paths.
-- Protocol 4.6 retains physical keyboard identity, credited clipboard-image chunks and consented diagnostic probes. The desktop workflow implementation adds PNG image semantics and shell file intent/control. Exact-version handshakes reject older peers, including 4.5; both PCs need compatible builds. Configuration schema 7 migrates known protocols through 4.5.0 while preserving durable settings and excluding live connection observations. Transport defaults to TCP 16100 and nearby pairing to TCP 16200. Old schemas using former default 15100 migrate once, including manual peer endpoints; custom ports remain unchanged. Migration validates the config and creates a byte-exact `config.json.pre-v7.bak` before rewriting, preserving an existing backup.
+- Protocol 4.6 retains physical keyboard identity, credited clipboard-image chunks and consented diagnostic probes. The desktop workflow implementation adds PNG image semantics and `ShellFileStart`, `ShellDragControl`, and `ShellFileReceiptResult`. Exact-version handshakes reject older peers, including 4.5; both PCs need compatible builds. Configuration schema 7 migrates known protocols through 4.5.0 while preserving durable settings and excluding live connection observations. Transport defaults to TCP 16100 and nearby pairing to TCP 16200. Old schemas using former default 15100 migrate once, including manual peer endpoints; custom ports remain unchanged. Migration validates the config and creates a byte-exact `config.json.pre-v7.bak` before rewriting, preserving an existing backup.
+- Clipboard images preserve bounded PNG or BMP bytes through the existing credit-controlled chunk transport. An individual encoded image is limited to 16 MiB, with separate decode/dimension limits. Outbound images share their allocation across peer/replay references. The aggregate inbound queue awaiting native clipboard application has a 32 MiB payload cap, plus one separately bounded broker-inflight image and a replay snapshot. Native clipboard application has its own broker acknowledgment and must not be inferred from receipt of image chunks.
 
 ## Authenticated session ownership
+
+Desktop file coordination is owned by `state/shell_file_ops.rs` and
+`state/shell_drag_ops.rs`. The authenticated session dispatches shell intent and
+control messages; file bytes still use the existing file credit, selected-user
+I/O, receipt-folder policy and content-validation pipeline. A peer- and
+transfer-bound receipt result distinguishes clipboard publication from transfer
+completion. Local file paths stay on the authenticated local broker interface.
+
+The tray owns Windows clipboard/OLE access. The native source handoff gate
+requires the retained drag identity and continuous physical left-button hold.
+Receiver readiness precedes source OLE cancellation and input handoff; only a
+subsequent physical source release authorizes the receiving OLE drop. The
+receiver runs in a bounded child process so a blocked OLE callback can be
+cancelled by ending that exact child. Broker loss, stale leases and cancellation
+revoke drag authority independently of successful file receipt.
 
 - A trusted peer may reach the daemon through either a locally initiated outbound connection or a reverse-initiated inbound connection. A nonpreferred direction is accepted when it is the only authenticated route, preserving one-sided LAN reachability.
 - When both physical directions race, both peers derive the same preferred connection: the lexicographically smaller machine id initiates it. The preferred authenticated session replaces and cancels an already claimed nonpreferred session; later nonpreferred duplicates cannot displace it.

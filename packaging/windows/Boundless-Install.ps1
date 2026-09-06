@@ -6457,18 +6457,34 @@ function Get-BoundlessExecutableVersion {
 
 function Get-BoundlessTrayProcessesForCurrentSession {
     $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $metadataById = @{}
+    # Keep every process in the shutdown inventory. The main-tray health check
+    # separately exempts only an exact helper child with a live matching parent.
+    try {
+        foreach ($metadata in @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'boundlesstray.exe'" -ErrorAction Stop)) {
+            $metadataById[[int]$metadata.ProcessId] = $metadata
+        }
+    }
+    catch {
+        # Missing role/parent evidence must never hide an extra tray process.
+        $metadataById = @{}
+    }
     return @(
         Get-Process -Name "boundlesstray" -ErrorAction SilentlyContinue |
             Where-Object { $_.SessionId -eq $sessionId } |
             ForEach-Object {
                 $path = try { $_.Path } catch { "" }
                 $responding = try { $_.Responding } catch { $false }
+                $metadata = $metadataById[[int]$_.Id]
                 [pscustomobject]@{
                     id = $_.Id
                     session_id = $_.SessionId
                     owner_sid = Get-ProcessOwnerSid -ProcessId $_.Id
                     path = $path
                     responding = $responding
+                    parent_id = if ($null -ne $metadata) { [int]$metadata.ParentProcessId } else { 0 }
+                    created_utc = if ($null -ne $metadata -and $null -ne $metadata.CreationDate) { $metadata.CreationDate.ToUniversalTime() } else { $null }
+                    shell_drag_receiver = $null -ne $metadata -and $metadata.CommandLine -match '^(?:"[^"]+"|[^\s"]+)\s+--boundless-shell-drag-helper\s*$'
                 }
             }
     )
@@ -6545,6 +6561,33 @@ function Assert-WindowsServiceExecutablePathFixtures {
     }
 }
 
+function Test-BoundlessShellDragReceiverSnapshot {
+    param(
+        [object]$Process,
+        [object[]]$Processes
+    )
+
+    foreach ($name in @('shell_drag_receiver', 'parent_id', 'created_utc', 'owner_sid', 'session_id')) {
+        if ($null -eq $Process.PSObject.Properties[$name]) { return $false }
+    }
+    if (-not $Process.shell_drag_receiver -or $null -eq $Process.created_utc -or [string]::IsNullOrWhiteSpace($Process.owner_sid)) {
+        return $false
+    }
+    foreach ($parent in @($Processes)) {
+        if ($parent.id -ne $Process.parent_id -or $parent.id -eq $Process.id) { continue }
+        foreach ($name in @('shell_drag_receiver', 'created_utc', 'owner_sid', 'session_id')) {
+            if ($null -eq $parent.PSObject.Properties[$name]) { return $false }
+        }
+        return -not $parent.shell_drag_receiver `
+            -and $null -ne $parent.created_utc `
+            -and $parent.created_utc -le $Process.created_utc `
+            -and $parent.owner_sid -eq $Process.owner_sid `
+            -and $parent.session_id -eq $Process.session_id `
+            -and (Test-WindowsPathEqual -Left $parent.path -Right $Process.path)
+    }
+    return $false
+}
+
 function Assert-SoleBoundlessTraySnapshot {
     param(
         [object[]]$Processes,
@@ -6552,7 +6595,9 @@ function Assert-SoleBoundlessTraySnapshot {
         [string]$Phase
     )
 
-    $processes = @($Processes)
+    $processes = @($Processes | Where-Object {
+        -not (Test-BoundlessShellDragReceiverSnapshot -Process $_ -Processes $Processes)
+    })
     if ($processes.Count -gt 1) {
         throw "Expected at most one Boundless tray $Phase, found $($processes.Count) in the current session."
     }
@@ -6561,6 +6606,9 @@ function Assert-SoleBoundlessTraySnapshot {
     }
 
     $process = $processes[0]
+    if ($null -ne $process.PSObject.Properties['shell_drag_receiver'] -and $process.shell_drag_receiver) {
+        throw "A Boundless file-drag helper $Phase has no verified main tray parent. Close Boundless and retry."
+    }
     if (-not (Test-WindowsPathEqual -Left $process.path -Right $ExpectedTrayPath)) {
         throw "Boundless tray $Phase was running from an unexpected path. Expected '$ExpectedTrayPath', got '$($process.path)'. Close the old or portable tray and retry."
     }
@@ -9763,6 +9811,45 @@ function Invoke-InstallHelperSelfTest {
     if ($acceptedTray.id -ne 123) {
         throw "Tray path fixture did not accept the installed path."
     }
+    $trayParent = [pscustomobject]@{
+        id = 123; path = $expectedTrayPath; responding = $true
+        shell_drag_receiver = $false; parent_id = 1
+        created_utc = [datetime]'2026-09-06T00:00:00Z'; owner_sid = $validSid; session_id = 7
+    }
+    $dragChild = [pscustomobject]@{
+        id = 124; path = $expectedTrayPath; responding = $true
+        shell_drag_receiver = $true; parent_id = 123
+        created_utc = [datetime]'2026-09-06T00:00:01Z'; owner_sid = $validSid; session_id = 7
+    }
+    $acceptedParent = Assert-SoleBoundlessTraySnapshot `
+        -Processes @($trayParent, $dragChild) -ExpectedTrayPath $expectedTrayPath -Phase 'in helper self-test'
+    if ($acceptedParent.id -ne 123) { throw 'Tray helper fixture did not preserve the main tray.' }
+    foreach ($mutation in @(
+        @{ property = 'parent_id'; value = 999 },
+        @{ property = 'created_utc'; value = [datetime]'2026-09-05T00:00:00Z' },
+        @{ property = 'created_utc'; value = $null },
+        @{ property = 'shell_drag_receiver'; value = $false },
+        @{ property = 'owner_sid'; value = 'S-1-5-21-9-9-9-1002' },
+        @{ property = 'session_id'; value = 8 },
+        @{ property = 'path'; value = 'C:\Portable\boundlesstray.exe' }
+    )) {
+        $invalidChild = $dragChild.PSObject.Copy()
+        $invalidChild.($mutation.property) = $mutation.value
+        $rejected = $false
+        try {
+            Assert-SoleBoundlessTraySnapshot -Processes @($trayParent, $invalidChild) `
+                -ExpectedTrayPath $expectedTrayPath -Phase 'in helper self-test' | Out-Null
+        }
+        catch { $rejected = $true }
+        if (-not $rejected) { throw "Tray helper fixture accepted an invalid $($mutation.property)." }
+    }
+    $orphanRejected = $false
+    try {
+        Assert-SoleBoundlessTraySnapshot -Processes @($dragChild) `
+            -ExpectedTrayPath $expectedTrayPath -Phase 'in orphan self-test' | Out-Null
+    }
+    catch { $orphanRejected = $true }
+    if (-not $orphanRejected) { throw 'Tray helper fixture accepted an orphan as the main tray.' }
     $wrongTrayRejected = $false
     try {
         Assert-SoleBoundlessTraySnapshot `
