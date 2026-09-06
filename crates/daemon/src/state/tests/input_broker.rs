@@ -269,7 +269,14 @@ async fn paused_broker_keeps_clipboard_live_and_allows_only_release_recovery() {
         assert!(!heartbeat.lock_should_be_active && !heartbeat.capture_active);
         assert!(
             state
-                .exchange_clipboard_broker(allowed_client(), &attach.broker_token, None, None, None)
+                .exchange_clipboard_broker(
+                    allowed_client(),
+                    &attach.broker_token,
+                    None,
+                    None,
+                    None,
+                    core_clipboard::ClipboardReadRejection::None
+                )
                 .await
                 .accepted
         );
@@ -282,6 +289,7 @@ async fn paused_broker_keeps_clipboard_live_and_allows_only_release_recovery() {
             Some(ClipboardPayload::Text("local while paused".into())),
             Some(1),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert!(local.accepted);
@@ -292,7 +300,14 @@ async fn paused_broker_keeps_clipboard_live_and_allows_only_release_recovery() {
         .await
         .expect("remote clipboard");
     let remote = state
-        .exchange_clipboard_broker(allowed_client(), &attach.broker_token, None, None, None)
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
         .await;
     assert!(
         matches!(remote.remote_payload.expect("clipboard receipt").payload,
@@ -3543,6 +3558,7 @@ async fn clipboard_broker_exchange_routes_local_payloads_to_connected_peers() {
             Some(ClipboardPayload::Text("broker-local".to_string())),
             Some(1),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
 
@@ -3584,7 +3600,14 @@ async fn newer_local_clipboard_payload_supersedes_broker_inflight_remote() {
         .expect("enqueue remote clipboard");
 
     let staged = state
-        .exchange_clipboard_broker(allowed_client(), &attach.broker_token, None, None, None)
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
         .await;
     assert!(staged.remote_payload.is_some());
     state
@@ -3599,6 +3622,7 @@ async fn newer_local_clipboard_payload_supersedes_broker_inflight_remote() {
             Some(ClipboardPayload::Text("new local".to_string())),
             Some(2),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert!(local.accepted);
@@ -3612,7 +3636,14 @@ async fn newer_local_clipboard_payload_supersedes_broker_inflight_remote() {
     );
 
     let next = state
-        .exchange_clipboard_broker(allowed_client(), &attach.broker_token, None, None, None)
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
         .await;
     assert!(
         next.remote_payload.is_none(),
@@ -3652,6 +3683,7 @@ async fn same_clipboard_sequence_retry_does_not_discard_newer_remote() {
             Some(ClipboardPayload::Text("local".to_string())),
             Some(44),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert_eq!(
@@ -3665,7 +3697,14 @@ async fn same_clipboard_sequence_retry_does_not_discard_newer_remote() {
         .await
         .expect("enqueue newer remote");
     let staged = state
-        .exchange_clipboard_broker(allowed_client(), &attach.broker_token, None, None, None)
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
         .await;
     assert!(staged.remote_payload.is_some());
 
@@ -3676,6 +3715,7 @@ async fn same_clipboard_sequence_retry_does_not_discard_newer_remote() {
             Some(ClipboardPayload::Text("local".to_string())),
             Some(44),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert_eq!(
@@ -3694,6 +3734,7 @@ async fn same_clipboard_sequence_retry_does_not_discard_newer_remote() {
             Some(ClipboardPayload::Text("local".to_string())),
             Some(45),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert!(
@@ -3720,6 +3761,7 @@ async fn invalid_local_clipboard_payload_reports_deterministic_rejection() {
             Some(ClipboardPayload::Image(vec![0; 64])),
             Some(3),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert!(outcome.accepted);
@@ -3728,6 +3770,77 @@ async fn invalid_local_clipboard_payload_reports_deterministic_rejection() {
         ClipboardBrokerLocalPayloadDisposition::DeterministicRejected
     );
 
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn clipboard_status_reports_rejection_receipt_failure_and_native_ack_separately() {
+    let (state, root) = service_mode_broker_state("boundless-clipboard-status-test").await;
+    let peer = join_connected_peer(&state).await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "test-broker".into(), true)
+        .await;
+    let rejection = core_clipboard::ClipboardReadRejection::ImageDimensionsTooLarge;
+    let denied = state
+        .exchange_clipboard_broker(None, &attach.broker_token, None, None, None, rejection)
+        .await;
+    assert!(!denied.accepted);
+    assert!(state.clipboard.sync.read().await.last_status.is_empty());
+    let reported = state
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            rejection,
+        )
+        .await;
+    assert!(reported.accepted);
+    assert_eq!(state.clipboard.sync.read().await.last_status, "rejected");
+    assert_eq!(
+        state.clipboard.sync.read().await.last_reason,
+        "image_dimensions_too_large"
+    );
+    let png = core_clipboard::images::png_from_native_bmp(&minimal_bmp_payload(64)).unwrap();
+    state
+        .enqueue_remote_clipboard_image(&peer, png)
+        .await
+        .unwrap();
+    assert_eq!(state.clipboard.sync.read().await.last_status, "received");
+    let staged = state
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
+        .await;
+    let remote = staged.remote_payload.unwrap();
+    assert_eq!(state.clipboard.sync.read().await.last_status, "received");
+    for applied in [false, true] {
+        state
+            .exchange_clipboard_broker(
+                allowed_client(),
+                &attach.broker_token,
+                None,
+                None,
+                Some(ClipboardBrokerApplyReport {
+                    source_peer_id: remote.peer_id.clone(),
+                    hash: remote.hash.clone(),
+                    applied,
+                    message: String::new(),
+                }),
+                core_clipboard::ClipboardReadRejection::None,
+            )
+            .await;
+        assert_eq!(
+            state.clipboard.sync.read().await.last_status,
+            if applied { "applied" } else { "apply_failed" }
+        );
+    }
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -3745,7 +3858,14 @@ async fn clipboard_broker_remote_payload_waits_for_apply_report_before_echo_supp
         .expect("enqueue remote clipboard");
 
     let staged = state
-        .exchange_clipboard_broker(allowed_client(), &attach.broker_token, None, None, None)
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
         .await;
     assert!(staged.accepted);
     let remote = staged
@@ -3774,6 +3894,7 @@ async fn clipboard_broker_remote_payload_waits_for_apply_report_before_echo_supp
                 applied: true,
                 message: String::new(),
             }),
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert!(reported.accepted);
@@ -3800,7 +3921,14 @@ async fn remote_apply_echo_does_not_supersede_newer_pending_remote() {
         .await
         .expect("enqueue remote A");
     let first = state
-        .exchange_clipboard_broker(allowed_client(), &attach.broker_token, None, None, None)
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
         .await;
     let remote_a = first.remote_payload.expect("stage remote A");
     state
@@ -3820,6 +3948,7 @@ async fn remote_apply_echo_does_not_supersede_newer_pending_remote() {
                 applied: true,
                 message: String::new(),
             }),
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert_eq!(
@@ -3841,6 +3970,7 @@ async fn remote_apply_echo_does_not_supersede_newer_pending_remote() {
             Some(ClipboardPayload::Text("remote-a".to_string())),
             Some(77),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert!(

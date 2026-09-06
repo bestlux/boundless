@@ -3,6 +3,25 @@ use std::io::{Read, Seek};
 
 use super::*;
 
+// In addition to the count limit, retain at most two maximum-size images in
+// the pending queue. One separate broker inflight image and the current replay
+// snapshot are each independently bounded by the encoded image policy.
+const MAX_PENDING_CLIPBOARD_BYTES: usize = 2 * core_clipboard::MAX_ENCODED_IMAGE_BYTES;
+
+fn clipboard_payload_bytes(payload: &ClipboardPayload) -> usize {
+    match payload {
+        ClipboardPayload::Text(text) => text.len(),
+        ClipboardPayload::Image(bytes) => bytes.len(),
+    }
+}
+
+fn pending_clipboard_bytes(queue: &VecDeque<PendingRemoteClipboardPayload>) -> usize {
+    queue
+        .iter()
+        .map(|item| clipboard_payload_bytes(&item.payload))
+        .sum()
+}
+
 // A started blocking operation cannot be cancelled with its awaiting RPC.
 // Keep its slot on that worker until the opened handle can take ownership.
 pub(super) async fn open_outbound_source_with_capacity<F>(
@@ -79,18 +98,8 @@ fn outbound_payload_from_clipboard_payload(payload: &ClipboardPayload) -> Outbou
     match payload {
         ClipboardPayload::Text(text) => OutboundPayload::ClipboardText { text: text.clone() },
         ClipboardPayload::Image(image_bmp) => OutboundPayload::ClipboardImage {
-            image_bmp: image_bmp.clone(),
+            image_bmp: Arc::from(image_bmp.as_slice()),
         },
-    }
-}
-
-fn clipboard_payload_from_outbound_payload(payload: &OutboundPayload) -> Option<ClipboardPayload> {
-    match payload {
-        OutboundPayload::ClipboardText { text } => Some(ClipboardPayload::Text(text.clone())),
-        OutboundPayload::ClipboardImage { image_bmp } => {
-            Some(ClipboardPayload::Image(image_bmp.clone()))
-        }
-        _ => None,
     }
 }
 
@@ -241,6 +250,12 @@ fn remove_oldest_coalescible_outgoing_input(queue: &mut VecDeque<OutboundPayload
 }
 
 impl AppState {
+    pub(crate) async fn set_clipboard_status(&self, status: &str, reason: &str) {
+        let mut sync = self.clipboard.sync.write().await;
+        sync.last_status = status.to_string();
+        sync.last_reason = reason.to_string();
+    }
+
     fn capture_obsolete_inflight_replay(
         sync: &mut ClipboardSyncState,
         replay: &ClipboardReplayState,
@@ -270,7 +285,7 @@ impl AppState {
 
     async fn store_latest_clipboard_replay(
         &self,
-        payload: ClipboardPayload,
+        payload: OutboundPayload,
         hash: String,
         source_peer_ids: HashSet<String>,
     ) {
@@ -294,15 +309,16 @@ impl AppState {
         peer_id: &str,
         payload: &OutboundPayload,
     ) -> bool {
-        let Some(hash) = clipboard_payload_hash_from_outbound_payload(payload) else {
-            return false;
-        };
-
         let mut sync = self.clipboard.sync.write().await;
         let Some(obsolete_hashes) = sync
             .obsolete_inflight_replay_hashes_by_peer
             .get_mut(peer_id)
         else {
+            return false;
+        };
+        // Most cursor requeues have no obsolete replay to compare. Avoid
+        // hashing the complete 16 MiB image once per 8 KiB chunk in that case.
+        let Some(hash) = clipboard_payload_hash_from_outbound_payload(payload) else {
             return false;
         };
         if !obsolete_hashes.remove(hash.as_str()) {
@@ -383,7 +399,7 @@ impl AppState {
             return None;
         }
         replay.inflight_peer_ids.insert(peer_id.to_string());
-        Some(outbound_payload_from_clipboard_payload(&replay.payload))
+        Some(replay.payload.clone())
     }
 
     async fn restore_replayed_clipboard_payload(
@@ -391,10 +407,15 @@ impl AppState {
         peer_id: &str,
         payload: &OutboundPayload,
     ) -> bool {
-        let Some(clipboard_payload) = clipboard_payload_from_outbound_payload(payload) else {
+        if !matches!(
+            payload,
+            OutboundPayload::ClipboardText { .. } | OutboundPayload::ClipboardImage { .. }
+        ) {
+            return false;
+        }
+        let Some(hash) = clipboard_payload_hash_from_outbound_payload(payload) else {
             return false;
         };
-        let hash = payload_hash_hex(&clipboard_payload);
 
         let mut sync = self.clipboard.sync.write().await;
         let Some(replay) = sync.pending_replay.as_mut() else {
@@ -525,10 +546,27 @@ impl AppState {
         if self.get_peer(peer_id).await.is_none() {
             anyhow::bail!("unknown peer {peer_id}");
         }
-        validate_bmp_payload(&image_bmp).context("invalid clipboard BMP payload")?;
+        validate_image_payload(&image_bmp).context("invalid clipboard image payload")?;
+        // The CLI still accepts a BMP file, but all local producers send PNG.
+        // Canonicalizing here keeps the native recapture hash stable after an
+        // apply, including a BMP supplied through the diagnostic command.
+        let image_bmp = if image_bmp.starts_with(core_clipboard::images::PNG_SIGNATURE) {
+            image_bmp
+        } else {
+            tokio::task::spawn_blocking(move || {
+                core_clipboard::images::png_from_native_bmp(&image_bmp)
+            })
+            .await
+            .context("clipboard image conversion task failed")??
+        };
 
-        self.queue_outgoing_bulk_payload(peer_id, OutboundPayload::ClipboardImage { image_bmp })
-            .await;
+        self.queue_outgoing_bulk_payload(
+            peer_id,
+            OutboundPayload::ClipboardImage {
+                image_bmp: image_bmp.into(),
+            },
+        )
+        .await;
         Ok(())
     }
 
@@ -577,18 +615,14 @@ impl AppState {
             }
         }
 
+        let outbound = outbound_payload_from_clipboard_payload(&payload);
         let initially_connected_payloads = initially_connected_peer_ids
             .iter()
-            .map(|peer_id| {
-                (
-                    peer_id.clone(),
-                    outbound_payload_from_clipboard_payload(&payload),
-                )
-            })
+            .map(|peer_id| (peer_id.clone(), outbound.clone()))
             .collect::<Vec<_>>();
 
         self.prune_stale_outgoing_clipboard_payloads().await;
-        self.store_latest_clipboard_replay(payload, hash, HashSet::new())
+        self.store_latest_clipboard_replay(outbound, hash, HashSet::new())
             .await;
 
         let currently_connected_peer_ids = self.connected_peer_ids().await;
@@ -609,6 +643,7 @@ impl AppState {
         }
 
         if initially_connected_peer_ids.is_empty() && !scheduled_late_replay {
+            self.set_clipboard_status("waiting_for_peer", "none").await;
             return Ok(LocalClipboardObservationOutcome::Accepted { delivered: false });
         }
 
@@ -626,6 +661,7 @@ impl AppState {
         }
         self.notify_outgoing_flush_signal();
 
+        self.set_clipboard_status("queued", "none").await;
         Ok(LocalClipboardObservationOutcome::Accepted {
             delivered: !initially_connected_peer_ids.is_empty() || scheduled_late_replay,
         })
@@ -677,9 +713,16 @@ impl AppState {
         if sync.pending_remote.back().map(|item| item.hash.as_str()) == Some(hash.as_str()) {
             return Ok(());
         }
-        if sync.pending_remote.len() >= MAX_PENDING_REMOTE_CLIPBOARD_ITEMS {
+        while !sync.pending_remote.is_empty()
+            && (sync.pending_remote.len() >= MAX_PENDING_REMOTE_CLIPBOARD_ITEMS
+                || pending_clipboard_bytes(&sync.pending_remote)
+                    .saturating_add(clipboard_payload_bytes(&payload))
+                    > MAX_PENDING_CLIPBOARD_BYTES)
+        {
             sync.pending_remote.pop_front();
         }
+        sync.last_status = "received".to_string();
+        sync.last_reason.clear();
         sync.pending_remote
             .push_back(PendingRemoteClipboardPayload {
                 peer_id: peer_id.to_string(),
@@ -709,7 +752,12 @@ impl AppState {
         item: PendingRemoteClipboardPayload,
     ) {
         let mut sync = self.clipboard.sync.write().await;
-        if sync.pending_remote.len() >= MAX_PENDING_REMOTE_CLIPBOARD_ITEMS {
+        while !sync.pending_remote.is_empty()
+            && (sync.pending_remote.len() >= MAX_PENDING_REMOTE_CLIPBOARD_ITEMS
+                || pending_clipboard_bytes(&sync.pending_remote)
+                    .saturating_add(clipboard_payload_bytes(&item.payload))
+                    > MAX_PENDING_CLIPBOARD_BYTES)
+        {
             sync.pending_remote.pop_back();
         }
         sync.pending_remote.push_front(item);
@@ -720,7 +768,12 @@ impl AppState {
         let Some(item) = sync.broker_inflight_remote.take() else {
             return;
         };
-        if sync.pending_remote.len() >= MAX_PENDING_REMOTE_CLIPBOARD_ITEMS {
+        while !sync.pending_remote.is_empty()
+            && (sync.pending_remote.len() >= MAX_PENDING_REMOTE_CLIPBOARD_ITEMS
+                || pending_clipboard_bytes(&sync.pending_remote)
+                    .saturating_add(clipboard_payload_bytes(&item.payload))
+                    > MAX_PENDING_CLIPBOARD_BYTES)
+        {
             sync.pending_remote.pop_back();
         }
         sync.pending_remote.push_front(item);
@@ -742,7 +795,7 @@ impl AppState {
         source_peer_id: &str,
         hash: &str,
         applied: bool,
-        error_message: &str,
+        _error_message: &str,
     ) -> bool {
         let item = {
             let mut sync = self.clipboard.sync.write().await;
@@ -767,11 +820,12 @@ impl AppState {
         }
 
         item.retry_count = item.retry_count.saturating_add(1);
+        self.set_clipboard_status("apply_failed", "apply_failed")
+            .await;
         if item.retry_count > crate::clipboard::MAX_REMOTE_CLIPBOARD_APPLY_RETRIES {
             tracing::warn!(
                 peer_id = %item.peer_id,
                 retry_count = item.retry_count,
-                error = error_message,
                 "dropping brokered remote clipboard payload after bounded retries"
             );
             return true;
@@ -780,7 +834,6 @@ impl AppState {
         tracing::warn!(
             peer_id = %item.peer_id,
             retry_count = item.retry_count,
-            error = error_message,
             "broker failed to apply remote clipboard payload; requeueing for retry"
         );
         self.requeue_remote_clipboard_payload_front(item).await;
@@ -795,6 +848,8 @@ impl AppState {
     ) {
         self.prune_stale_outgoing_clipboard_payloads().await;
         let mut sync = self.clipboard.sync.write().await;
+        sync.last_status = "applied".to_string();
+        sync.last_reason.clear();
         let previous = sync.pending_replay.clone();
         if let Some(previous) = previous.as_ref() {
             Self::capture_obsolete_inflight_replay(&mut sync, previous);
@@ -804,7 +859,7 @@ impl AppState {
         sync.suppress_echo_hash = Some(hash.to_string());
         sync.last_observed_hash = Some(hash.to_string());
         sync.pending_replay = Some(ClipboardReplayState {
-            payload: payload.clone(),
+            payload: outbound_payload_from_clipboard_payload(payload),
             hash: hash.to_string(),
             source_peer_ids,
             scheduled_peer_ids: HashSet::new(),
@@ -1468,7 +1523,7 @@ impl AppState {
             direction: "incoming".to_string(),
             kind: "clipboard_image".to_string(),
             peer_id: peer_id.to_string(),
-            detail: "payload_type=bmp disposition=received".to_string(),
+            detail: "payload_type=image disposition=received".to_string(),
             size_bytes: size_bytes as u64,
         });
     }
@@ -1479,7 +1534,7 @@ impl AppState {
             direction: "outgoing".to_string(),
             kind: "clipboard_image".to_string(),
             peer_id: peer_id.to_string(),
-            detail: "payload_type=bmp disposition=sent".to_string(),
+            detail: "payload_type=image disposition=sent".to_string(),
             size_bytes: size_bytes as u64,
         });
     }

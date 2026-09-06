@@ -97,6 +97,8 @@ fn default_elevated_injector_signature_trust() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipboardRuntimeSnapshot {
     pub backend_mode: String,
+    pub last_status: String,
+    pub last_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

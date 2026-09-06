@@ -21,8 +21,8 @@ use tokio::sync::{Mutex, RwLock, watch};
 use tracing::info;
 
 use core_clipboard::{
-    BmpValidationError, ClipboardPayload, ClipboardPolicy, ClipboardPolicyError, payload_hash_hex,
-    validate_bmp_payload, validate_payload,
+    BmpValidationError, ClipboardPayload, ClipboardPolicy, ClipboardPolicyError,
+    ImageValidationError, payload_hash_hex, validate_image_payload, validate_payload,
 };
 use core_discovery::parse_manual_target;
 use core_input::{
@@ -264,6 +264,8 @@ pub(crate) struct ControlPlaneSnapshotBundle {
     pub(crate) input_handoff_config: InputHandoffConfig,
     pub(crate) input_capture_backend_mode: String,
     pub(crate) clipboard_backend_mode: String,
+    pub(crate) clipboard_last_status: String,
+    pub(crate) clipboard_last_reason: String,
     pub(crate) pending_inject_frames: usize,
     pub(crate) pending_inject_high_water: usize,
     pub(crate) elevated_injector_state: String,

@@ -188,6 +188,10 @@ mod windows_app {
     #[derive(Debug, Clone, Deserialize, Default)]
     struct UiClipboardRuntime {
         backend_mode: String,
+        #[serde(default)]
+        last_status: String,
+        #[serde(default)]
+        last_reason: String,
     }
 
     #[derive(Debug, Clone, Deserialize)]
@@ -500,6 +504,8 @@ mod windows_app {
                         .clipboard_runtime
                         .map(|runtime| UiClipboardRuntime {
                             backend_mode: runtime.backend_mode,
+                            last_status: runtime.last_status,
+                            last_reason: runtime.last_reason,
                         })
                         .unwrap_or_default(),
                 })?;

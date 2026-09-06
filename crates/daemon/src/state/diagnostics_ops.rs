@@ -338,7 +338,7 @@ impl AppState {
         payload: &ClipboardPayload,
     ) -> Result<Option<String>> {
         if let ClipboardPayload::Image(image_bmp) = payload {
-            validate_bmp_payload(image_bmp).context("invalid clipboard BMP payload")?;
+            validate_image_payload(image_bmp).context("invalid clipboard image payload")?;
         }
 
         let policy = ClipboardPolicy {

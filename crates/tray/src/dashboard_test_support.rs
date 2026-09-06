@@ -177,6 +177,7 @@ pub(super) fn sample_first_run_snapshot() -> UiSnapshot {
         },
         clipboard_runtime: UiClipboardRuntime {
             backend_mode: "direct".to_string(),
+            ..Default::default()
         },
     }
 }

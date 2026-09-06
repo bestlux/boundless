@@ -537,6 +537,7 @@ impl AppState {
         local_payload: Option<ClipboardPayload>,
         local_sequence: Option<u64>,
         apply_report: Option<ClipboardBrokerApplyReport>,
+        local_read_status: core_clipboard::ClipboardReadRejection,
     ) -> ClipboardBrokerExchangeOutcome {
         if let Some(reason) = self.input_broker_client_rejection(&verified_client) {
             self.record_input_broker_rejection("clipboard_exchange", reason)
@@ -563,6 +564,19 @@ impl AppState {
                     .to_string(),
                 ..Default::default()
             };
+        }
+
+        if local_read_status != core_clipboard::ClipboardReadRejection::None {
+            self.set_clipboard_status("rejected", local_read_status.reason())
+                .await;
+            self.record_transport_event(TransportEventRecord {
+                timestamp: Utc::now(),
+                direction: "local".to_string(),
+                kind: "clipboard_local_read_rejected".to_string(),
+                peer_id: "none".to_string(),
+                detail: format!("disposition=rejected reason={}", local_read_status.reason()),
+                size_bytes: 0,
+            });
         }
 
         if let Some(report) = apply_report {
@@ -615,6 +629,8 @@ impl AppState {
                     }
                     Err(error) => {
                         let disposition = classify_clipboard_local_payload_error(&error);
+                        self.set_clipboard_status("rejected", "policy_or_validation")
+                            .await;
                         message = format!("clipboard broker local payload rejected: {error:#}");
                         let reason = match disposition {
                             ClipboardBrokerLocalPayloadDisposition::DeterministicRejected => {
@@ -1066,6 +1082,7 @@ fn classify_clipboard_local_payload_error(
 ) -> ClipboardBrokerLocalPayloadDisposition {
     if error.downcast_ref::<ClipboardPolicyError>().is_some()
         || error.downcast_ref::<BmpValidationError>().is_some()
+        || error.downcast_ref::<ImageValidationError>().is_some()
     {
         ClipboardBrokerLocalPayloadDisposition::DeterministicRejected
     } else {

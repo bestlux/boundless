@@ -42,17 +42,7 @@ if (-not (Test-Path -LiteralPath $harness)) {
 }
 
 $MaxClipboardTextBytes = 255 * 1024
-$MaxClipboardImageBytes = 8 * 1024 * 1024
-$BmpHeaderBytes = 54
-
-function Get-BmpPayloadBytes {
-    param(
-        [int]$Width,
-        [int]$Height
-    )
-
-    return ([int64]$Width * [int64]$Height * 4L) + [int64]$BmpHeaderBytes
-}
+$MaxClipboardImageBytes = 16 * 1024 * 1024
 
 function Get-ClipboardLabPresets {
     $presets = New-Object System.Collections.Generic.List[object]
@@ -88,16 +78,19 @@ function Get-ClipboardLabPresets {
         })
 
     foreach ($image in @(
-            @{ variant = "image-screenshot-scale"; label = "synthetic:image:screenshot-scale"; width = 1366; height = 768; base = 90.0 },
-            @{ variant = "image-1080p"; label = "synthetic:image:1080p"; width = 1920; height = 1080; base = 145.0 },
-            @{ variant = "image-4k-policy-bound"; label = "synthetic:image:4k-policy-bound"; width = 3840; height = 2160; base = 0.0 },
-            @{ variant = "image-near-limit"; label = "synthetic:image:near-limit"; width = 1448; height = 1448; base = 160.0 }
+            @{ variant = "image-screenshot-scale"; label = "synthetic:image:screenshot-scale"; bytes = 1MB; base = 90.0 },
+            @{ variant = "image-1080p"; label = "synthetic:image:1080p"; bytes = 2MB; base = 145.0 },
+            @{ variant = "image-4k"; label = "synthetic:image:4k"; bytes = 8MB; base = 160.0 },
+            @{ variant = "image-near-limit"; label = "synthetic:image:near-limit"; bytes = $MaxClipboardImageBytes; base = 160.0 },
+            @{ variant = "image-encoded-over-limit"; label = "synthetic:image:encoded-over-limit"; bytes = ($MaxClipboardImageBytes + 1); base = 0.0 }
         )) {
-        $payloadBytes = Get-BmpPayloadBytes -Width $image.width -Height $image.height
+        # Assigned encoded-byte fixtures, not compression estimates derived
+        # from screen dimensions. Real images also face decoded pixel limits.
+        $payloadBytes = $image.bytes
         $presets.Add([pscustomobject]@{
                 scenario = "image-clipboard"
                 variant = $image.variant
-                payload_kind = "image-bmp"
+                payload_kind = "image-png"
                 payload_label = $image.label
                 payload_bytes = [int64]$payloadBytes
                 policy_limit_bytes = [int64]$MaxClipboardImageBytes
@@ -147,7 +140,7 @@ function New-ClipboardLabObservations {
                 $duration = if ($null -ne $latency) { $latency } else { $null }
                 $classification = Get-ProvisionalClassification -Status $status -LatencyMs $latency
                 $reason = if ($status -eq "skipped") {
-                    "provisional no-op: estimated BMP bytes exceed current clipboard image policy limit"
+                    "provisional no-op: synthetic encoded PNG byte count exceeds current clipboard image policy limit"
                 }
                 else {
                     "provisional synthetic dry-run classification only"
@@ -338,7 +331,7 @@ function Assert-ClipboardObservationMetadata {
     )
 
     $expectedTextVariants = @("text-small", "text-medium", "text-large-policy-limit")
-    $expectedImageVariants = @("image-screenshot-scale", "image-1080p", "image-4k-policy-bound", "image-near-limit")
+    $expectedImageVariants = @("image-screenshot-scale", "image-1080p", "image-4k", "image-near-limit", "image-encoded-over-limit")
     $expectedVariants = @($expectedTextVariants + $expectedImageVariants)
     $expectedDirectionsSorted = @($ExpectedDirections | Sort-Object -Unique)
     $directionCount = $expectedDirectionsSorted.Count
@@ -346,26 +339,26 @@ function Assert-ClipboardObservationMetadata {
 
     Assert-ObservationFieldSet -Observations $PacketObservations -PropertyName "direction" -ExpectedValues $expectedDirectionsSorted -Label "clipboard lab directions"
     Assert-ObservationFieldSet -Observations $PacketObservations -PropertyName "scenario_variant" -ExpectedValues $expectedVariants -Label "clipboard lab scenario variants"
-    Assert-ObservationFieldSet -Observations $PacketObservations -PropertyName "payload_kind" -ExpectedValues @("text", "image-bmp") -Label "clipboard lab payload kinds"
+    Assert-ObservationFieldSet -Observations $PacketObservations -PropertyName "payload_kind" -ExpectedValues @("text", "image-png") -Label "clipboard lab payload kinds"
 
     foreach ($variant in $expectedTextVariants) {
         $rows = @($PacketObservations | Where-Object { $_.scenario_variant -eq $variant })
         Assert-ObservationRows -Rows $rows -ExpectedCount $rowsPerVariant -Label $variant -ExpectedPayloadKind "text" -ExpectedStatus "passed" -ExpectedClassification "acceptable" -ExpectedPolicy "accepted" -ExpectSynthetic $true
     }
 
-    foreach ($variant in @("image-screenshot-scale", "image-1080p", "image-near-limit")) {
+    foreach ($variant in @("image-screenshot-scale", "image-1080p", "image-4k", "image-near-limit")) {
         $rows = @($PacketObservations | Where-Object { $_.scenario_variant -eq $variant })
-        Assert-ObservationRows -Rows $rows -ExpectedCount $rowsPerVariant -Label $variant -ExpectedPayloadKind "image-bmp" -ExpectedStatus "passed" -ExpectedClassification "acceptable" -ExpectedPolicy "accepted" -ExpectSynthetic $true
+        Assert-ObservationRows -Rows $rows -ExpectedCount $rowsPerVariant -Label $variant -ExpectedPayloadKind "image-png" -ExpectedStatus "passed" -ExpectedClassification "acceptable" -ExpectedPolicy "accepted" -ExpectSynthetic $true
     }
 
-    $policyBoundRows = @($PacketObservations | Where-Object { $_.scenario_variant -eq "image-4k-policy-bound" })
-    Assert-ObservationRows -Rows $policyBoundRows -ExpectedCount $rowsPerVariant -Label "image-4k-policy-bound" -ExpectedPayloadKind "image-bmp" -ExpectedStatus "skipped" -ExpectedClassification "no-op" -ExpectedPolicy "rejected-by-current-policy" -ExpectSynthetic $true
+    $policyBoundRows = @($PacketObservations | Where-Object { $_.scenario_variant -eq "image-encoded-over-limit" })
+    Assert-ObservationRows -Rows $policyBoundRows -ExpectedCount $rowsPerVariant -Label "image-encoded-over-limit" -ExpectedPayloadKind "image-png" -ExpectedStatus "skipped" -ExpectedClassification "no-op" -ExpectedPolicy "rejected-by-current-policy" -ExpectSynthetic $true
     foreach ($row in $policyBoundRows) {
         if ([int64]$row.bytes -ne 0L) {
-            throw "image-4k-policy-bound rows must preserve bytes=0 for skipped policy-bound observations."
+            throw "image-encoded-over-limit rows must preserve bytes=0 for skipped observations."
         }
         if ([int64]$row.payload_bytes -le [int64]$row.policy_limit_bytes) {
-            throw "image-4k-policy-bound rows must preserve payload_bytes greater than policy_limit_bytes."
+            throw "image-encoded-over-limit rows must preserve payload_bytes greater than policy_limit_bytes."
         }
     }
 }
@@ -378,7 +371,7 @@ function Invoke-ClipboardLabValidation {
     $directionCount = $Direction.Count
 
     Assert-SummaryMatchesObservations -Packet $packet -Observations $observations -ScenarioName "text-clipboard" -ExpectedSuccess (3 * $directionCount * $Iterations) -ExpectedFailure 0 -ExpectedSkipped 0 -ExpectedNoOp 0 -ExpectedAcceptable (3 * $directionCount * $Iterations) -ExpectedPayloadMin 128L -ExpectedPayloadMax ([int64]$MaxClipboardTextBytes)
-    Assert-SummaryMatchesObservations -Packet $packet -Observations $observations -ScenarioName "image-clipboard" -ExpectedSuccess (3 * $directionCount * $Iterations) -ExpectedFailure 0 -ExpectedSkipped (1 * $directionCount * $Iterations) -ExpectedNoOp (1 * $directionCount * $Iterations) -ExpectedAcceptable (3 * $directionCount * $Iterations) -ExpectedPayloadMin (Get-BmpPayloadBytes -Width 1366 -Height 768) -ExpectedPayloadMax (Get-BmpPayloadBytes -Width 3840 -Height 2160)
+    Assert-SummaryMatchesObservations -Packet $packet -Observations $observations -ScenarioName "image-clipboard" -ExpectedSuccess (4 * $directionCount * $Iterations) -ExpectedFailure 0 -ExpectedSkipped (1 * $directionCount * $Iterations) -ExpectedNoOp (1 * $directionCount * $Iterations) -ExpectedAcceptable (4 * $directionCount * $Iterations) -ExpectedPayloadMin 1MB -ExpectedPayloadMax ($MaxClipboardImageBytes + 1)
     Assert-ClipboardObservationMetadata -PacketObservations $packetObservations -ExpectedIterations $Iterations -ExpectedDirections $Direction
 
     if ($packet.privacy.payload_contents_recorded -ne $false -or $packet.privacy.raw_peer_ids_recorded -ne $false -or $packet.privacy.raw_paths_recorded -ne $false) {

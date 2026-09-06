@@ -941,6 +941,13 @@ impl ControlPlaneService for ControlPlaneApi {
                 local_sequence: request
                     .local_sequence_valid
                     .then_some(request.local_sequence),
+                local_read_status: match ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::try_from(request.local_read_status) {
+                    Ok(ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::InvalidImage) => core_clipboard::ClipboardReadRejection::InvalidImage,
+                    Ok(ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::EncodedImageTooLarge) => core_clipboard::ClipboardReadRejection::EncodedImageTooLarge,
+                    Ok(ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::ImageDimensionsTooLarge) => core_clipboard::ClipboardReadRejection::ImageDimensionsTooLarge,
+                    Ok(ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::TextTooLarge) => core_clipboard::ClipboardReadRejection::TextTooLarge,
+                    _ => core_clipboard::ClipboardReadRejection::None,
+                },
                 apply_report: request.apply_report.map(|report| {
                     app_commands::ClipboardBrokerApplyReportCommand {
                         source_peer_id: report.source_peer_id,
@@ -1422,6 +1429,8 @@ fn map_input_runtime(snapshot: InputRuntimeSnapshot) -> InputRuntimeStatusReply 
 fn map_clipboard_runtime(snapshot: ClipboardRuntimeSnapshot) -> ClipboardRuntimeStatusReply {
     ClipboardRuntimeStatusReply {
         backend_mode: snapshot.backend_mode,
+        last_status: snapshot.last_status,
+        last_reason: snapshot.last_reason,
     }
 }
 
@@ -1430,7 +1439,8 @@ fn clipboard_payload_from_proto(
 ) -> Option<ClipboardPayload> {
     match payload?.payload? {
         clipboard_broker_payload::Payload::Text(text) => Some(ClipboardPayload::Text(text)),
-        clipboard_broker_payload::Payload::ImageBmp(image_bmp) => {
+        clipboard_broker_payload::Payload::ImageBmp(image_bmp)
+        | clipboard_broker_payload::Payload::ImagePng(image_bmp) => {
             Some(ClipboardPayload::Image(image_bmp))
         }
     }
@@ -1441,7 +1451,11 @@ fn clipboard_payload_to_proto(payload: ClipboardPayload) -> ClipboardBrokerPaylo
         payload: Some(match payload {
             ClipboardPayload::Text(text) => clipboard_broker_payload::Payload::Text(text),
             ClipboardPayload::Image(image_bmp) => {
-                clipboard_broker_payload::Payload::ImageBmp(image_bmp)
+                if image_bmp.starts_with(core_clipboard::images::PNG_SIGNATURE) {
+                    clipboard_broker_payload::Payload::ImagePng(image_bmp)
+                } else {
+                    clipboard_broker_payload::Payload::ImageBmp(image_bmp)
+                }
             }
         }),
     }

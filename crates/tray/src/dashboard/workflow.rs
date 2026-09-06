@@ -353,6 +353,14 @@ impl DashboardApp {
             ui.heading("Sharing");
             ui.add_space(4.0);
             ui.label("Choose what you share with your trusted PCs.");
+            if let Some((message, warning)) = clipboard_status_message(
+                &self.snapshot.clipboard_runtime.last_status,
+                &self.snapshot.clipboard_runtime.last_reason,
+            ) {
+                let text = egui::RichText::new(message);
+                ui.label(if warning { text.color(egui::Color32::from_rgb(224, 159, 60)) } else { text.weak() });
+                ui.add_space(4.0);
+            }
             for (name, label) in [
                 ("share_input", "Share keyboard and mouse"),
                 ("share_clipboard", "Share clipboard"),
@@ -957,6 +965,37 @@ fn input_sharing_health(backend_mode: &str) -> SharingHealth {
     }
 }
 
+fn clipboard_status_message(status: &str, reason: &str) -> Option<(&'static str, bool)> {
+    let message = match status {
+        "rejected" => match reason {
+            "image_too_large" => {
+                "Image was not shared: its compressed size exceeds 16 MiB. Send it as a file instead."
+            }
+            "image_dimensions_too_large" => {
+                "Image was not shared: it exceeds the image dimensions or decoded memory limit. Resize it or send it as a file."
+            }
+            "text_too_large" => {
+                "Text was not shared: it exceeds the clipboard size limit. Send it as a file instead."
+            }
+            "invalid_image" => {
+                "Image was not shared: the clipboard image is invalid or unsupported. Try copying it from an image editor."
+            }
+            _ => {
+                "Clipboard was not shared because it did not pass validation. Try copying it again, or send it as a file."
+            }
+        },
+        "apply_failed" => {
+            "Received clipboard could not be applied. Another application may be holding the clipboard; copy again to retry."
+        }
+        "queued" => "Clipboard queued for your connected PCs.",
+        "waiting_for_peer" => "Clipboard saved for sharing when a trusted PC connects.",
+        "received" => "Clipboard received; waiting for the local clipboard.",
+        "applied" => "Received clipboard is ready to paste.",
+        _ => return None,
+    };
+    Some((message, matches!(status, "rejected" | "apply_failed")))
+}
+
 fn clipboard_sharing_health(backend_mode: &str) -> SharingHealth {
     match backend_mode {
         "user_session_broker" | "direct" => SharingHealth::Healthy,
@@ -977,6 +1016,24 @@ fn render_sharing_health(ui: &mut egui::Ui, label: &str, health: SharingHealth) 
 #[cfg(test)]
 mod sharing_health_tests {
     use super::*;
+
+    #[test]
+    fn clipboard_receipt_does_not_claim_native_publication() {
+        let received = clipboard_status_message("received", "none").unwrap();
+        assert!(received.0.contains("waiting"));
+        let applied = clipboard_status_message("applied", "none").unwrap();
+        assert!(applied.0.contains("ready to paste"));
+        assert!(
+            clipboard_status_message("rejected", "image_dimensions_too_large")
+                .unwrap()
+                .1
+        );
+        assert!(
+            clipboard_status_message("apply_failed", "apply_failed")
+                .unwrap()
+                .1
+        );
+    }
 
     #[test]
     fn sharing_health_distinguishes_healthy_degraded_and_unknown_backends() {

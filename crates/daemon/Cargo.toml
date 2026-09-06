@@ -43,6 +43,9 @@ ipc-api = { path = "../ipc-api" }
 peer-transport = { path = "../peer-transport" }
 platform-windows = { path = "../platform-windows" }
 
+[dev-dependencies]
+crc32fast = "1.5.0"
+
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4.1"
 windows-service = "0.8.0"

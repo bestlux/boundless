@@ -14,7 +14,7 @@ pub struct PendingRemoteClipboardPayload {
 
 #[derive(Debug, Clone)]
 pub(super) struct ClipboardReplayState {
-    pub(super) payload: ClipboardPayload,
+    pub(super) payload: peer_transport::OutboundPayload,
     pub(super) hash: String,
     pub(super) source_peer_ids: HashSet<String>,
     pub(super) scheduled_peer_ids: HashSet<String>,
@@ -23,6 +23,8 @@ pub(super) struct ClipboardReplayState {
 
 #[derive(Debug, Default)]
 pub(super) struct ClipboardSyncState {
+    pub(super) last_status: String,
+    pub(super) last_reason: String,
     pub(super) last_observed_hash: Option<String>,
     pub(super) suppress_echo_hash: Option<String>,
     pub(super) pending_remote: VecDeque<PendingRemoteClipboardPayload>,

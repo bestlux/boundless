@@ -171,7 +171,7 @@ impl SessionRuntime {
             direction: "incoming".to_string(),
             kind: "clipboard_image_superseded".to_string(),
             peer_id: peer_id.to_string(),
-            detail: format!("payload_type=bmp disposition=superseded reason={successor}"),
+            detail: format!("payload_type=image disposition=superseded reason={successor}"),
             size_bytes: 0,
         });
     }

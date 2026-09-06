@@ -511,7 +511,7 @@ where
                     writer_ctx.writer,
                     &WireMessage::ClipboardImage {
                         machine_id: local_machine_id.to_string(),
-                        data: image_bmp.clone(),
+                        data: image_bmp.to_vec(),
                     },
                     writer_ctx.frame_buffer,
                 )
@@ -538,7 +538,7 @@ where
             Ok(SendPayloadOutcome::SentClipboardCursor {
                 requeue: Some(OutboundPayload::ClipboardImageCursor {
                     transfer_id,
-                    image_bmp: std::sync::Arc::from(image_bmp.clone()),
+                    image_bmp: image_bmp.clone(),
                     offset_bytes: 0,
                 }),
                 completed: None,

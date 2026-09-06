@@ -57,6 +57,7 @@ struct BrokerCaptureBatch {
 
 #[derive(Debug, Default)]
 struct ClipboardBrokerState {
+    local_read_status: core_clipboard::ClipboardReadRejection,
     last_sequence: Option<u64>,
     pending_local_payload: Option<PendingLocalClipboardPayload>,
     unread_newer_sequence: Option<u64>,
@@ -961,9 +962,11 @@ impl ClipboardBrokerState {
             // ResourceExhausted retry loop at the tonic boundary.
             self.pending_local_payload = None;
             self.last_sequence = Some(sequence);
+            self.local_read_status = (&error).into();
             return Some(error);
         }
 
+        self.local_read_status = core_clipboard::ClipboardReadRejection::None;
         self.pending_local_payload = Some(PendingLocalClipboardPayload { sequence, payload });
         None
     }
@@ -976,6 +979,21 @@ impl ClipboardBrokerState {
         match result {
             Ok(payload) => Ok(self.stage_local_read(sequence, payload)),
             Err(error) => {
+                let rejection = error
+                    .downcast_ref::<core_clipboard::ImageValidationError>()
+                    .map(core_clipboard::ClipboardReadRejection::from)
+                    .or_else(|| {
+                        error
+                            .downcast_ref::<core_clipboard::ClipboardPolicyError>()
+                            .map(core_clipboard::ClipboardReadRejection::from)
+                    });
+                if let Some(rejection) = rejection {
+                    // This value cannot become valid while its sequence is
+                    // unchanged. Report the safe reason, then wait for a copy.
+                    self.stage_local_read(sequence, None);
+                    self.local_read_status = rejection;
+                    return Ok(None);
+                }
                 self.unread_newer_sequence = Some(sequence);
                 Err(error)
             }
@@ -4055,6 +4073,41 @@ mod input_broker_tests {
             "an unchanged oversize sequence must not retry toward tonic"
         );
         assert!(state.should_read_sequence(53));
+        assert_eq!(
+            state.local_read_status,
+            core_clipboard::ClipboardReadRejection::EncodedImageTooLarge
+        );
+    }
+
+    #[test]
+    fn invalid_native_clipboard_image_is_reported_once_without_rereading_or_retrying_payload() {
+        let mut state = ClipboardBrokerState::default();
+        state
+            .stage_local_read_result(
+                61,
+                Err(core_clipboard::ImageValidationError::DimensionsTooLarge.into()),
+            )
+            .expect("deterministic native failure is consumed");
+        assert!(!state.should_read_sequence(61));
+        assert!(state.should_read_sequence(62));
+        assert!(state.local_payload_for_request().is_none());
+        assert_eq!(
+            state.local_read_status,
+            core_clipboard::ClipboardReadRejection::ImageDimensionsTooLarge
+        );
+        state
+            .stage_local_read_result(
+                62,
+                Ok(Some(core_clipboard::ClipboardPayload::Text(
+                    "next copy".into(),
+                ))),
+            )
+            .unwrap();
+        assert_eq!(
+            state.local_read_status,
+            core_clipboard::ClipboardReadRejection::None
+        );
+        assert!(state.local_payload_for_request().is_some());
     }
 
     #[test]
@@ -4650,6 +4703,23 @@ async fn clipboard_broker_exchange_once(
             apply_report: state.apply_report_for_request(),
             local_sequence_valid: local_sequence.is_some(),
             local_sequence: local_sequence.unwrap_or_default(),
+            local_read_status: match state.local_read_status {
+                core_clipboard::ClipboardReadRejection::None => {
+                    ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::None
+                }
+                core_clipboard::ClipboardReadRejection::InvalidImage => {
+                    ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::InvalidImage
+                }
+                core_clipboard::ClipboardReadRejection::EncodedImageTooLarge => {
+                    ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::EncodedImageTooLarge
+                }
+                core_clipboard::ClipboardReadRejection::ImageDimensionsTooLarge => {
+                    ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::ImageDimensionsTooLarge
+                }
+                core_clipboard::ClipboardReadRejection::TextTooLarge => {
+                    ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::TextTooLarge
+                }
+            } as i32,
         })
         .await?
         .into_inner();
@@ -4657,6 +4727,7 @@ async fn clipboard_broker_exchange_once(
         bail!("clipboard broker exchange rejected: {}", reply.message);
     }
     state.mark_apply_report_accepted();
+    state.local_read_status = core_clipboard::ClipboardReadRejection::None;
     let local_disposition = ClipboardBrokerLocalPayloadDisposition::try_from(
         reply.local_payload_disposition,
     )
@@ -4806,7 +4877,8 @@ fn clipboard_payload_from_proto(
         clipboard_broker_payload::Payload::Text(text) => {
             Some(core_clipboard::ClipboardPayload::Text(text))
         }
-        clipboard_broker_payload::Payload::ImageBmp(image_bmp) => {
+        clipboard_broker_payload::Payload::ImageBmp(image_bmp)
+        | clipboard_broker_payload::Payload::ImagePng(image_bmp) => {
             Some(core_clipboard::ClipboardPayload::Image(image_bmp))
         }
     }
@@ -4819,7 +4891,11 @@ fn clipboard_payload_to_proto(payload: core_clipboard::ClipboardPayload) -> Clip
                 clipboard_broker_payload::Payload::Text(text)
             }
             core_clipboard::ClipboardPayload::Image(image_bmp) => {
-                clipboard_broker_payload::Payload::ImageBmp(image_bmp)
+                if image_bmp.starts_with(core_clipboard::images::PNG_SIGNATURE) {
+                    clipboard_broker_payload::Payload::ImagePng(image_bmp)
+                } else {
+                    clipboard_broker_payload::Payload::ImageBmp(image_bmp)
+                }
             }
         }),
     }

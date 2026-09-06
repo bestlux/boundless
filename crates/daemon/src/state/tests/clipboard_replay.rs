@@ -1,6 +1,78 @@
 use super::*;
 
 #[tokio::test]
+async fn pending_image_queue_has_aggregate_byte_limit_and_keeps_newest_values() {
+    let root = std::env::temp_dir().join(format!(
+        "boundless-clipboard-byte-budget-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let state =
+        AppState::load_or_create_with_paths(root.join("config.json"), root.join("security"))
+            .unwrap();
+    for value in 0..3 {
+        let mut image = minimal_bmp_payload(value);
+        image.resize(core_clipboard::MAX_ENCODED_IMAGE_BYTES, 0);
+        state
+            .enqueue_remote_clipboard_image("peer-a", image)
+            .await
+            .unwrap();
+    }
+    let first = state.dequeue_remote_clipboard_payload().await.unwrap();
+    let second = state.dequeue_remote_clipboard_payload().await.unwrap();
+    assert!(matches!(first.payload, ClipboardPayload::Image(ref bytes) if bytes[56] == 1));
+    assert!(matches!(second.payload, ClipboardPayload::Image(ref bytes) if bytes[56] == 2));
+    assert!(state.dequeue_remote_clipboard_payload().await.is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn image_fanout_and_replay_share_one_encoded_allocation() {
+    let root = std::env::temp_dir().join(format!(
+        "boundless-clipboard-shared-fanout-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let state =
+        AppState::load_or_create_with_paths(root.join("config.json"), root.join("security"))
+            .unwrap();
+    let mut peers = Vec::new();
+    for index in 0..2 {
+        let (code, _) = state.create_pairing_code(120).await;
+        let peer = state
+            .join_peer(
+                code,
+                format!("127.0.0.1:{}", 15100 + index),
+                Some(format!("peer-{index}")),
+            )
+            .await
+            .unwrap();
+        state.set_peer_connected(&peer, true).await.unwrap();
+        peers.push(peer);
+    }
+    state
+        .queue_local_clipboard_image_for_connected_peers(minimal_bmp_payload(32))
+        .await
+        .unwrap();
+    let first = state.drain_outgoing(&peers[0]).await;
+    let second = state.drain_outgoing(&peers[1]).await;
+    let OutboundPayload::ClipboardImage { image_bmp: first } = &first[0] else {
+        panic!("first image")
+    };
+    let OutboundPayload::ClipboardImage { image_bmp: second } = &second[0] else {
+        panic!("second image")
+    };
+    assert!(Arc::ptr_eq(first, second));
+    let sync = state.clipboard.sync.read().await;
+    let OutboundPayload::ClipboardImage { image_bmp: replay } =
+        &sync.pending_replay.as_ref().unwrap().payload
+    else {
+        panic!("replay image")
+    };
+    assert!(Arc::ptr_eq(first, replay));
+    drop(sync);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn clipboard_event_producers_retain_metadata_without_content() {
     const SECRET: &str = "BOUNDLESS_SECRET_SENTINEL_3800edc7";
     let root = std::env::temp_dir().join(format!(
@@ -21,8 +93,8 @@ async fn clipboard_event_producers_retain_metadata_without_content() {
     assert!(!rendered.contains(SECRET));
     assert_eq!(events[0].detail, "payload_type=text disposition=received");
     assert_eq!(events[1].detail, "payload_type=text disposition=sent");
-    assert_eq!(events[2].detail, "payload_type=bmp disposition=received");
-    assert_eq!(events[3].detail, "payload_type=bmp disposition=sent");
+    assert_eq!(events[2].detail, "payload_type=image disposition=received");
+    assert_eq!(events[3].detail, "payload_type=image disposition=sent");
     assert_eq!(events[0].size_bytes, SECRET.len() as u64);
     assert_eq!(events[2].size_bytes, 128);
 
@@ -204,7 +276,7 @@ async fn clipboard_sync_persists_disconnected_local_image_for_replay() {
     );
     assert!(matches!(
         outgoing.first(),
-        Some(OutboundPayload::ClipboardImage { image_bmp }) if image_bmp == &image
+        Some(OutboundPayload::ClipboardImage { image_bmp }) if image_bmp.as_ref() == image.as_slice()
     ));
 
     let _ = std::fs::remove_dir_all(&root);
@@ -1299,7 +1371,7 @@ async fn clipboard_image_sync_dedupes_current_snapshot_and_blocks_echo() {
     assert_eq!(first.len(), 1);
     assert!(matches!(
         first.first(),
-        Some(OutboundPayload::ClipboardImage { image_bmp }) if image_bmp == &image
+        Some(OutboundPayload::ClipboardImage { image_bmp }) if image_bmp.as_ref() == image.as_slice()
     ));
 
     let deduped = state

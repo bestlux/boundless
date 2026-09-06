@@ -733,6 +733,7 @@ dependencies = [
  "core-protocol",
  "core-security",
  "core-transfer",
+ "crc32fast",
  "dirs",
  "ipc-api",
  "mdns-sd",
@@ -1092,6 +1093,7 @@ dependencies = [
 name = "core-clipboard"
 version = "5.1.0"
 dependencies = [
+ "image",
  "serde",
  "sha2",
  "thiserror 2.0.18",

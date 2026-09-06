@@ -966,6 +966,27 @@ mod tests {
         out
     }
 
+    fn synthetic_png_payload(size_bytes: usize, marker: u8) -> Vec<u8> {
+        let mut bmp = minimal_bmp_payload();
+        bmp[54] = marker;
+        let png = core_clipboard::images::png_from_native_bmp(&bmp).expect("synthetic PNG");
+        assert!(size_bytes >= png.len() + 12);
+        // A valid private ancillary chunk makes the encoded transport size
+        // exact without relying on compressibility or retaining a fixture.
+        let padding_length = size_bytes - png.len() - 12;
+        let mut output = Vec::with_capacity(size_bytes);
+        output.extend_from_slice(&png[..33]);
+        output.extend_from_slice(&(padding_length as u32).to_be_bytes());
+        let crc_start = output.len();
+        output.extend_from_slice(b"bpAd");
+        output.resize(output.len() + padding_length, 0);
+        let crc = crc32fast::hash(&output[crc_start..]);
+        output.extend_from_slice(&crc.to_be_bytes());
+        output.extend_from_slice(&png[33..]);
+        assert_eq!(output.len(), size_bytes);
+        output
+    }
+
     async fn flush_profile_clipboard_image<W>(state: &AppState, peer_id: &str, writer: &mut W)
     where
         W: AsyncWrite + Unpin,
@@ -1030,7 +1051,7 @@ mod tests {
             "direct-outbound" => {
                 let (state, peer_id, root) = state_with_peer_for_queue_test().await;
                 state
-                    .queue_clipboard_image(&peer_id, synthetic_bmp_payload(size_bytes))
+                    .queue_clipboard_image(&peer_id, synthetic_png_payload(size_bytes, 0x7f))
                     .await
                     .expect("queue direct clipboard image");
                 let mut writer = tokio::io::sink();
@@ -1048,8 +1069,8 @@ mod tests {
                     .await
                     .expect("connect peer for local clipboard replay");
                 let queued = state
-                    .queue_local_clipboard_image_for_connected_peers(synthetic_bmp_payload(
-                        size_bytes,
+                    .queue_local_clipboard_image_for_connected_peers(synthetic_png_payload(
+                        size_bytes, 0x7f,
                     ))
                     .await
                     .expect("queue local clipboard image");
@@ -1064,7 +1085,7 @@ mod tests {
             }
             "inbound-chunked" => {
                 let (state, peer_id, root) = state_with_peer_for_queue_test().await;
-                let image = synthetic_bmp_payload(size_bytes);
+                let image = synthetic_png_payload(size_bytes, 0x7f);
                 let hash_hex = clipboard_image_hash_hex(&image);
                 let mut inbound_transfers = HashMap::new();
                 handle_clipboard_image_start(
@@ -1457,7 +1478,7 @@ mod tests {
         );
         assert!(state.transport_events().await.iter().any(|event| {
             event.kind == "clipboard_image_superseded"
-                && event.detail == "payload_type=bmp disposition=superseded reason=clipboard_text"
+                && event.detail == "payload_type=image disposition=superseded reason=clipboard_text"
         }));
 
         let mut inline_image = minimal_bmp_payload();
@@ -1504,7 +1525,7 @@ mod tests {
         assert!(state.transport_events().await.iter().any(|event| {
             event.kind == "clipboard_image_superseded"
                 && event.detail
-                    == "payload_type=bmp disposition=superseded reason=clipboard_image_inline"
+                    == "payload_type=image disposition=superseded reason=clipboard_image_inline"
         }));
 
         remote.disconnect().await;
@@ -1636,9 +1657,8 @@ mod tests {
             state_with_ordered_peer_for_queue_test("a-machine", "b-machine");
         let (state_b, peer_a, root_b) =
             state_with_ordered_peer_for_queue_test("b-machine", "a-machine");
-        let image_a = synthetic_bmp_payload(128 * 1024);
-        let mut image_b = synthetic_bmp_payload(128 * 1024);
-        image_b[54] = 0x42;
+        let image_a = synthetic_png_payload(128 * 1024, 0x7f);
+        let image_b = synthetic_png_payload(128 * 1024, 0x42);
 
         state_a
             .queue_clipboard_image(&peer_b, image_a.clone())
@@ -2533,7 +2553,7 @@ mod tests {
             .requeue_outgoing_front(
                 &peer_id,
                 vec![OutboundPayload::ClipboardImage {
-                    image_bmp: image_bmp.clone(),
+                    image_bmp: image_bmp.clone().into(),
                 }],
             )
             .await;
@@ -2634,7 +2654,7 @@ mod tests {
     #[tokio::test]
     async fn rapid_direct_clipboard_supersession_completes_latest_and_unblocks_layout() {
         let (state, peer_id, root) = state_with_peer_for_queue_test().await;
-        let oldest_image = synthetic_bmp_payload(32 * 1024);
+        let oldest_image = synthetic_png_payload(32 * 1024, 0x7f);
         state
             .queue_clipboard_image(&peer_id, oldest_image.clone())
             .await
@@ -2683,8 +2703,7 @@ mod tests {
 
         let mut newest_image = Vec::new();
         for index in 0..(peer_transport::MAX_INBOUND_TRANSFERS_PER_PEER + 3) {
-            let mut image = synthetic_bmp_payload(32 * 1024 + index);
-            image[54] = index as u8;
+            let image = synthetic_png_payload(32 * 1024 + index, index as u8);
             newest_image = image.clone();
             state
                 .queue_clipboard_image(&peer_id, image)
@@ -2873,7 +2892,7 @@ mod tests {
             .requeue_outgoing_front(
                 &peer_id,
                 vec![OutboundPayload::ClipboardImage {
-                    image_bmp: vec![0u8; 300 * 1024],
+                    image_bmp: vec![0u8; 300 * 1024].into(),
                 }],
             )
             .await;
@@ -3919,7 +3938,8 @@ mod tests {
     #[tokio::test]
     async fn chunked_clipboard_image_transfer_reassembles_and_queues_remote_payload() {
         let (state, peer_id, root) = state_with_peer_for_queue_test().await;
-        let image = minimal_bmp_payload();
+        let image = core_clipboard::images::png_from_native_bmp(&minimal_bmp_payload())
+            .expect("synthetic PNG");
         let hash_hex = payload_hash_hex(&ClipboardPayload::Image(image.clone()));
         let mut inbound_transfers = HashMap::new();
         let split = image.len() / 2;
@@ -4011,7 +4031,7 @@ mod tests {
             .expect("hash mismatch should be recorded as clipboard metadata");
         assert_eq!(
             rejection.detail,
-            "payload_type=bmp disposition=rejected reason=hash_mismatch"
+            "payload_type=image disposition=rejected reason=hash_mismatch"
         );
         let rendered = format!("{events:?}");
         assert!(!rendered.contains(PEER_HASH_SENTINEL));

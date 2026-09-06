@@ -228,6 +228,8 @@ pub struct ClipboardBrokerExchangeCommand {
     pub broker_token: String,
     pub local_payload: Option<ClipboardPayload>,
     pub local_sequence: Option<u64>,
+    #[serde(default)]
+    pub local_read_status: core_clipboard::ClipboardReadRejection,
     pub apply_report: Option<ClipboardBrokerApplyReportCommand>,
 }
 

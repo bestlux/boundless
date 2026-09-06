@@ -706,6 +706,7 @@ impl ControlPlaneApp for DaemonControlPlaneApp {
                         applied: report.applied,
                         message: report.message,
                     }),
+                command.local_read_status,
             )
             .await;
 
@@ -1139,6 +1140,8 @@ fn build_clipboard_runtime_snapshot(
 ) -> ClipboardRuntimeSnapshot {
     ClipboardRuntimeSnapshot {
         backend_mode: bundle.clipboard_backend_mode.clone(),
+        last_status: bundle.clipboard_last_status.clone(),
+        last_reason: bundle.clipboard_last_reason.clone(),
     }
 }
 

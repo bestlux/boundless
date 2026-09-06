@@ -227,6 +227,8 @@ message InputRuntimeStatusReply {
 
 message ClipboardRuntimeStatusReply {
   string backend_mode = 1;
+  string last_status = 2;
+  string last_reason = 3;
 }
 
 message HotkeySetRequest {
@@ -632,6 +634,7 @@ message ClipboardBrokerPayload {
   oneof payload {
     string text = 1;
     bytes image_bmp = 2;
+    bytes image_png = 3;
   }
 }
 
@@ -648,6 +651,15 @@ message ClipboardBrokerExchangeRequest {
   ClipboardBrokerApplyReport apply_report = 3;
   bool local_sequence_valid = 4;
   uint64 local_sequence = 5;
+  ClipboardBrokerLocalReadStatus local_read_status = 6;
+}
+
+enum ClipboardBrokerLocalReadStatus {
+  CLIPBOARD_BROKER_LOCAL_READ_STATUS_NONE = 0;
+  CLIPBOARD_BROKER_LOCAL_READ_STATUS_INVALID_IMAGE = 1;
+  CLIPBOARD_BROKER_LOCAL_READ_STATUS_ENCODED_IMAGE_TOO_LARGE = 2;
+  CLIPBOARD_BROKER_LOCAL_READ_STATUS_IMAGE_DIMENSIONS_TOO_LARGE = 3;
+  CLIPBOARD_BROKER_LOCAL_READ_STATUS_TEXT_TOO_LARGE = 4;
 }
 
 enum ClipboardBrokerLocalPayloadDisposition {

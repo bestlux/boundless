@@ -101,7 +101,7 @@ pub enum OutboundPayload {
         text: String,
     },
     ClipboardImage {
-        image_bmp: Vec<u8>,
+        image_bmp: Arc<[u8]>,
     },
     ClipboardImageCursor {
         transfer_id: String,

@@ -792,7 +792,7 @@ impl ClipboardImageRejectionMetrics {
                 received_bytes,
             } => format!(" expected_bytes={expected_bytes} received_bytes={received_bytes}"),
         };
-        format!("payload_type=bmp disposition=rejected reason={reason}{metadata}")
+        format!("payload_type=image disposition=rejected reason={reason}{metadata}")
     }
 }
 
@@ -803,6 +803,7 @@ async fn record_clipboard_image_rejected(
     metrics: ClipboardImageRejectionMetrics,
     size_bytes: u64,
 ) {
+    state.set_clipboard_status("rejected", reason).await;
     state.record_transport_event(TransportEventRecord {
         timestamp: Utc::now(),
         direction: "incoming".to_string(),
