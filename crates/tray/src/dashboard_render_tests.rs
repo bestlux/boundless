@@ -529,6 +529,11 @@ fn administrator_control_is_visible_and_only_reports_cleanup_when_blocked() {
                 })),
                 worker: std::sync::Mutex::new(None),
                 worker_done: std::sync::Mutex::new(None),
+                environment: ElevatedInputEnvironment {
+                    direct_lane_available: || panic!("dashboard fixture must not probe helper ownership"),
+                    num_lock_state: || panic!("dashboard fixture must not probe Num Lock"),
+                    saved_consent: || panic!("dashboard fixture must not probe saved consent"),
+                },
             }),
         });
         harness.settle();
@@ -573,6 +578,11 @@ fn saved_administrator_choice_is_visible_and_can_be_revoked_while_restoring() {
                     })),
                     worker: std::sync::Mutex::new(None),
                     worker_done: std::sync::Mutex::new(None),
+                    environment: ElevatedInputEnvironment {
+                        direct_lane_available: || panic!("dashboard fixture must not probe helper ownership"),
+                        num_lock_state: || panic!("dashboard fixture must not probe Num Lock"),
+                        saved_consent: || panic!("dashboard fixture must not probe saved consent"),
+                    },
                 }),
             });
             harness.settle();

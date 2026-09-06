@@ -803,8 +803,12 @@ impl InjectedInputState {
     }
 
     fn switch_to_direct_lane(&mut self) -> Result<()> {
-        ensure_direct_input_lane_available()?;
-        let num_lock_on = platform_windows::input::num_lock_state_from_dedicated_message_lane()
+        let environment = self.elevated_controller.as_ref().map_or_else(
+            ElevatedInputEnvironment::default,
+            |controller| controller.inner.environment,
+        );
+        ensure_direct_input_lane_available_with(environment.direct_lane_available)?;
+        let num_lock_on = (environment.num_lock_state)()
             .context("refresh destination Num Lock while leaving elevated input")?;
         if !self
             .windows_input
@@ -2108,6 +2112,14 @@ async fn input_broker_exchange_loop(
 mod input_broker_tests {
     use super::*;
 
+    fn recovery_environment() -> ElevatedInputEnvironment {
+        ElevatedInputEnvironment {
+            direct_lane_available: || Ok(true),
+            num_lock_state: || Ok(false),
+            saved_consent: || Ok(false),
+        }
+    }
+
     #[test]
     fn standalone_capture_modes_can_resume_without_a_tray_broker_receipt() {
         for mode in ["hook_raw", "hook", "hook_raw_keyboard_hook_degraded",
@@ -2378,7 +2390,9 @@ mod input_broker_tests {
 
     #[test]
     fn elevated_cleanup_retains_confirmed_and_possible_direct_releases() {
-        let controller = ElevatedInputController::start().expect("start test controller");
+        let controller = ElevatedInputController::start_with_environment(
+            String::new(), recovery_environment(),
+        ).expect("start test controller");
         update_elevated_input_status(&controller.inner.status, |status| {
             status.state = platform_windows::elevated_input::InputInjectorState::Unavailable;
             status.reason =
@@ -2440,8 +2454,58 @@ mod input_broker_tests {
     }
 
     #[test]
+    fn elevated_recovery_keeps_releases_pending_until_helper_absence_is_confirmed() {
+        for probe in [
+            (|| Ok(false)) as fn() -> Result<bool>,
+            || Err(anyhow::anyhow!("scripted ownership probe failure")),
+        ] {
+            let controller = ElevatedInputController::start_with_environment(
+                String::new(),
+                ElevatedInputEnvironment {
+                    direct_lane_available: probe,
+                    num_lock_state: || panic!("blocked recovery must not refresh Num Lock"),
+                    ..recovery_environment()
+                },
+            ).expect("start test controller");
+            update_elevated_input_status(&controller.inner.status, |status| {
+                status.state = platform_windows::elevated_input::InputInjectorState::Unavailable;
+                status.direct_fallback_safe = false;
+                status.direct_recovery_cleanup_required = true;
+            });
+            let mut injected = InjectedInputState::with_elevated_controller(
+                WindowsNumLockState::new(false), controller,
+            );
+            injected.observe(&[core_input::InputEvent::Key {
+                scan_code: 29,
+                state: core_input::KeyState::Down,
+                semantics: core_input::KeySemantics::Physical,
+            }]);
+            let mut batch = BrokerInjectBatchState::default();
+            batch.stage_local_cleanup(&mut injected);
+            let pending_releases = batch.pending_local_releases.clone();
+            assert_eq!(pending_releases.len(), 1);
+            assert!(!batch.process_local_cleanup_with(&mut injected, |_, _| {
+                panic!("unconfirmed helper absence must not inject direct releases")
+            }));
+            assert_eq!(batch.pending_local_releases, pending_releases);
+            assert!(batch.pending_elevated_cleanup.is_some());
+            assert_eq!(injected.delivery_lane, InputDeliveryLane::Blocked);
+            assert!(!injected.elevated_status().direct_fallback_safe);
+            assert!(injected.elevated_status().direct_recovery_cleanup_required);
+            assert_eq!(injected.elevated_status().reason,
+                platform_windows::elevated_input::InputInjectorReason::ShutdownIncomplete);
+            // The transition itself must also re-check ownership, independently
+            // of the controller's earlier stop result.
+            assert!(injected.switch_to_direct_lane().is_err());
+            assert_eq!(injected.delivery_lane, InputDeliveryLane::Blocked);
+        }
+    }
+
+    #[test]
     fn hard_helper_exit_resets_authorization_and_releases_held_ctrl_before_direct_resume() {
-        let controller = ElevatedInputController::start().expect("start test controller");
+        let controller = ElevatedInputController::start_with_environment(
+            String::new(), recovery_environment(),
+        ).expect("start test controller");
         update_elevated_input_status(&controller.inner.status, |status| {
             status.state = platform_windows::elevated_input::InputInjectorState::Unavailable;
             status.reason = platform_windows::elevated_input::InputInjectorReason::ParentExited;
@@ -2505,7 +2569,9 @@ mod input_broker_tests {
 
     #[test]
     fn hard_helper_exit_while_direct_and_idle_clears_recovery_latch_during_cleanup() {
-        let controller = ElevatedInputController::start().expect("start test controller");
+        let controller = ElevatedInputController::start_with_environment(
+            String::new(), recovery_environment(),
+        ).expect("start test controller");
         update_elevated_input_status(&controller.inner.status, |status| {
             status.state = platform_windows::elevated_input::InputInjectorState::Unavailable;
             status.reason = platform_windows::elevated_input::InputInjectorReason::ParentExited;
@@ -2536,7 +2602,9 @@ mod input_broker_tests {
 
     #[test]
     fn hard_helper_exit_between_sessions_completes_controller_only_recovery() {
-        let controller = ElevatedInputController::start().expect("start test controller");
+        let controller = ElevatedInputController::start_with_environment(
+            String::new(), recovery_environment(),
+        ).expect("start test controller");
         update_elevated_input_status(&controller.inner.status, |status| {
             status.state = platform_windows::elevated_input::InputInjectorState::Active;
             status.direct_fallback_safe = false;
@@ -4670,9 +4738,13 @@ fn observe_injected_input_outcome(
 }
 
 fn ensure_direct_input_lane_available() -> Result<()> {
-    if !platform_windows::elevated_input::direct_input_lane_available()
-        .context("probe elevated input lane before direct injection")?
-    {
+    ensure_direct_input_lane_available_with(
+        platform_windows::elevated_input::direct_input_lane_available,
+    )
+}
+
+fn ensure_direct_input_lane_available_with(probe: fn() -> Result<bool>) -> Result<()> {
+    if !probe().context("probe elevated input lane before direct injection")? {
         bail!("elevated input helper still owns the interactive input lane");
     }
     Ok(())

@@ -100,15 +100,37 @@ struct ElevatedInputControllerInner {
     status: std::sync::Arc<std::sync::Mutex<ElevatedInputControllerStatus>>,
     worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     worker_done: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    environment: ElevatedInputEnvironment,
+}
+
+// Keep machine observations explicit so synthetic recovery fixtures do not
+// borrow the installed helper's ownership marker, Num Lock state, or consent.
+#[derive(Clone, Copy)]
+struct ElevatedInputEnvironment {
+    direct_lane_available: fn() -> anyhow::Result<bool>,
+    num_lock_state: fn() -> anyhow::Result<bool>,
+    saved_consent: fn() -> anyhow::Result<bool>,
+}
+
+impl Default for ElevatedInputEnvironment {
+    fn default() -> Self {
+        Self {
+            direct_lane_available: platform_windows::elevated_input::direct_input_lane_available,
+            num_lock_state: platform_windows::input::num_lock_state_from_dedicated_message_lane,
+            saved_consent: saved_admin_input_consent,
+        }
+    }
 }
 
 impl ElevatedInputController {
-    #[cfg(test)]
-    fn start() -> anyhow::Result<Self> {
-        Self::start_for_endpoint(String::new())
+    fn start_for_endpoint(endpoint: String) -> anyhow::Result<Self> {
+        Self::start_with_environment(endpoint, ElevatedInputEnvironment::default())
     }
 
-    fn start_for_endpoint(endpoint: String) -> anyhow::Result<Self> {
+    fn start_with_environment(
+        endpoint: String,
+        environment: ElevatedInputEnvironment,
+    ) -> anyhow::Result<Self> {
         let (command_tx, command_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let status = std::sync::Arc::new(std::sync::Mutex::new(
@@ -118,7 +140,7 @@ impl ElevatedInputController {
         let worker = std::thread::Builder::new()
             .name("boundless-elevated-input-controller".to_string())
             .spawn(move || {
-                elevated_input_controller_worker(command_rx, worker_status, endpoint);
+                elevated_input_controller_worker(command_rx, worker_status, endpoint, environment);
                 let _ = done_tx.send(());
             })
             .context("spawn elevated input controller")?;
@@ -128,6 +150,7 @@ impl ElevatedInputController {
                 status,
                 worker: std::sync::Mutex::new(Some(worker)),
                 worker_done: std::sync::Mutex::new(Some(done_rx)),
+                environment,
             }),
         })
     }
@@ -363,6 +386,7 @@ fn elevated_input_controller_worker(
     commands: std::sync::mpsc::Receiver<ElevatedInputControllerCommand>,
     status: std::sync::Arc<std::sync::Mutex<ElevatedInputControllerStatus>>,
     endpoint: String,
+    environment: ElevatedInputEnvironment,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -394,7 +418,7 @@ fn elevated_input_controller_worker(
                     || current.state == platform_windows::elevated_input::InputInjectorState::Stopping {
                     continue;
                 }
-                let saved_consent = saved_admin_input_consent();
+                let saved_consent = (environment.saved_consent)();
                 let saved_consent = match saved_consent {
                     Ok(saved) => saved,
                     Err(_) => {
@@ -530,13 +554,13 @@ fn elevated_input_controller_worker(
                 }
             }
             Ok(ElevatedInputControllerCommand::Disable(reply)) => {
-                let stopped = stop_elevated_input_client(&runtime, &status, &mut client);
+                let stopped = stop_elevated_input_client(&runtime, &status, &mut client, environment);
                 if let Some(reply) = reply {
                     let _ = reply.send(stopped);
                 }
             }
             Ok(ElevatedInputControllerCommand::Revoke) => {
-                let _ = stop_elevated_input_client(&runtime, &status, &mut client);
+                let _ = stop_elevated_input_client(&runtime, &status, &mut client, environment);
                 let revoked = matches!(run_elevated_input_operation(&runtime, ELEVATED_INPUT_CONTROL_TIMEOUT,
                     platform_windows::admin_input::disable(&endpoint)), Ok(Ok(())));
                 update_elevated_input_status(&status, |status| {
@@ -549,7 +573,7 @@ fn elevated_input_controller_worker(
                 });
             }
             Ok(ElevatedInputControllerCommand::Shutdown(reply)) => {
-                let _ = stop_elevated_input_client(&runtime, &status, &mut client);
+                let _ = stop_elevated_input_client(&runtime, &status, &mut client, environment);
                 let _ = reply.send(());
                 break;
             }
@@ -557,7 +581,7 @@ fn elevated_input_controller_worker(
                 // A lost attachment reply can follow a successfully persisted
                 // choice. Keep revocation available even after that uncertain
                 // setup result, and reflect changes made by another session.
-                if let Ok(saved) = saved_admin_input_consent() {
+                if let Ok(saved) = (environment.saved_consent)() {
                     update_elevated_input_status(&status, |status| {
                         status.persistent_enabled = saved;
                     });
@@ -573,13 +597,13 @@ fn elevated_input_controller_worker(
                             status.state = platform_windows::elevated_input::InputInjectorState::Unavailable;
                             status.reason = platform_windows::elevated_input::InputInjectorReason::IpcUnavailable;
                         });
-                        let _ = stop_elevated_input_client(&runtime, &status, &mut client);
+                        let _ = stop_elevated_input_client(&runtime, &status, &mut client, environment);
                     }
                 }
                 last_heartbeat = std::time::Instant::now();
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = stop_elevated_input_client(&runtime, &status, &mut client);
+                let _ = stop_elevated_input_client(&runtime, &status, &mut client, environment);
                 break;
             }
         }
@@ -614,13 +638,13 @@ fn stop_elevated_input_client(
     runtime: &tokio::runtime::Runtime,
     status: &std::sync::Arc<std::sync::Mutex<ElevatedInputControllerStatus>>,
     client: &mut Option<platform_windows::elevated_input::InjectorClient>,
+    environment: ElevatedInputEnvironment,
 ) -> bool {
     let current = read_elevated_input_status(status);
     let fallback_was_safe = current.direct_fallback_safe;
     let recovery_was_required = current.direct_recovery_cleanup_required;
     let Some(active) = client.take() else {
-        let helper_lane_absent = platform_windows::elevated_input::direct_input_lane_available()
-            .unwrap_or(false);
+        let helper_lane_absent = (environment.direct_lane_available)().unwrap_or(false);
         if recovery_was_required || !fallback_was_safe {
             mark_direct_recovery_required_after_helper_exit(status, helper_lane_absent);
             // This second, cleanup-owned stop may proceed only after the
@@ -657,8 +681,7 @@ fn stop_elevated_input_client(
             true
         }
         Ok(Err(_)) | Err(_) => {
-            let helper_lane_absent =
-                platform_windows::elevated_input::direct_input_lane_available().unwrap_or(false);
+            let helper_lane_absent = (environment.direct_lane_available)().unwrap_or(false);
             // A failed stop of a present client can leave helper-injected keys
             // held even after the process and its mutex disappear. Never make
             // the direct lane safe in this same call: the broker must first
