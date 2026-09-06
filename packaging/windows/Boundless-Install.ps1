@@ -224,33 +224,139 @@ function ConvertTo-ProcessArgument {
     return '"' + ($Value -replace '"', '\"') + '"'
 }
 
-function ConvertTo-BoundlessCompressedEncodedCommand {
+function New-BoundlessScriptLaunch {
     param([string]$Source)
 
-    $sourceBytes = [Text.Encoding]::UTF8.GetBytes($Source)
-    $buffer = [IO.MemoryStream]::new()
+    # Workers remain ordinary, inspectable scripts. Elevated callers use a
+    # machine-owned parent and an Administrators owner, so their unelevated
+    # identity cannot change the worker through owner WRITE_DAC authority.
+    $elevated = Test-IsAdministrator
+    $parent = if ($elevated) { Get-BoundlessProgramDataRoot } else { [IO.Path]::GetTempPath() }
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $sddl = if ($elevated) {
+        Get-BoundlessAdminOnlyStageSddl
+    }
+    else {
+        "O:${sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$sid)"
+    }
+    $root = Join-Path $parent "BoundlessWorker-$([guid]::NewGuid().ToString('N'))"
+    $security = [Security.AccessControl.DirectorySecurity]::new()
+    $security.SetSecurityDescriptorSddlForm($sddl)
+    $item = New-BoundlessSecuredDirectoryAtomic -Path $root -Security $security
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Worker directory was a reparse point."
+    }
+    if ($elevated) { Assert-BoundlessAdminOnlyAcl -Path $root -RequireProtected $true | Out-Null }
+    $path = Join-Path $root "Boundless-Worker.ps1"
+    $encoding = [Text.UTF8Encoding]::new($true)
+    [byte[]]$sourceBytes = $encoding.GetPreamble() + $encoding.GetBytes($Source)
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try { $expectedHash = [BitConverter]::ToString($sha256.ComputeHash($sourceBytes)).Replace("-", "") }
+    finally { $sha256.Dispose() }
     try {
-        $gzip = [IO.Compression.GZipStream]::new(
-            $buffer,
-            [IO.Compression.CompressionMode]::Compress,
-            $true
-        )
-        try { $gzip.Write($sourceBytes, 0, $sourceBytes.Length) }
-        finally { $gzip.Dispose() }
-        $compressed = [Convert]::ToBase64String($buffer.ToArray())
+        $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+        try { $stream.Write($sourceBytes, 0, $sourceBytes.Length) }
+        finally { $stream.Dispose() }
+        return [pscustomobject]@{
+            path = $path
+            root = $root
+            # Anchor the bytes generated from the loaded helper, never a fresh
+            # read of this caller-writable file after it has been published.
+            sha256 = $expectedHash
+        }
     }
-    finally {
-        $buffer.Dispose()
+    catch {
+        if (Test-Path -LiteralPath $path) { [IO.File]::Delete($path) }
+        [IO.Directory]::Delete($root)
+        throw
     }
-    $launcher = @'
-$b=[Convert]::FromBase64String("__COMPRESSED_SOURCE__")
-$i=[IO.MemoryStream]::new($b)
-$g=[IO.Compression.GZipStream]::new($i,[IO.Compression.CompressionMode]::Decompress)
-$r=[IO.StreamReader]::new($g,[Text.Encoding]::UTF8)
-try{& ([scriptblock]::Create($r.ReadToEnd()))}
-finally{$r.Dispose();$g.Dispose();$i.Dispose()}
-'@.Replace("__COMPRESSED_SOURCE__", $compressed)
-    return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($launcher))
+}
+
+function Remove-BoundlessScriptLaunch {
+    param([object]$Launch)
+
+    if ($null -eq $Launch) { return }
+    $root = [IO.Path]::GetFullPath([string]$Launch.root)
+    if (
+        [IO.Path]::GetFileName($root) -notmatch '^BoundlessWorker-[0-9a-f]{32}$' -or
+        -not (Test-WindowsPathEqual -Left $Launch.path -Right (Join-Path $root "Boundless-Worker.ps1"))
+    ) {
+        throw "Refusing unsafe worker script cleanup."
+    }
+    # Exact files only: never recursively remove an unexpected worker entry.
+    if (Test-Path -LiteralPath $Launch.path) { [IO.File]::Delete($Launch.path) }
+    if (Test-Path -LiteralPath $root) { [IO.Directory]::Delete($root) }
+}
+
+function New-BoundlessElevatedScriptBootstrap {
+    param([object]$Launch)
+
+    if ($Launch.sha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw "Elevated worker bootstrap received an invalid source hash."
+    }
+    # This small, plaintext command is the only code crossing UAC. The source
+    # directory is caller-writable; execute only its hash-verified copy inside
+    # a newly created admin-only directory. Never invoke the source path.
+    $source = @'
+& {
+param([string]$SourcePath, [string]$ExpectedSha256)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+function New-BoundlessSecuredDirectoryAtomic {
+__SECURED_DIRECTORY_FUNCTION__
+}
+function Assert-BoundlessAdminOnlyAcl {
+__ADMIN_ACL_FUNCTION__
+}
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]::new($identity)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw "Worker bootstrap did not receive an elevated token."
+}
+if ($ExpectedSha256 -notmatch '^[0-9A-Fa-f]{64}$') { throw "Invalid worker source hash." }
+$parent = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
+if ([string]::IsNullOrWhiteSpace($parent)) { throw "Worker bootstrap has no machine stage parent." }
+$root = Join-Path $parent "BoundlessWorker-$([guid]::NewGuid().ToString('N'))"
+$security = [Security.AccessControl.DirectorySecurity]::new()
+$security.SetSecurityDescriptorSddlForm("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+$item = New-BoundlessSecuredDirectoryAtomic -Path $root -Security $security
+if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Worker stage was a reparse point." }
+Assert-BoundlessAdminOnlyAcl -Path $root -RequireProtected $true | Out-Null
+$worker = Join-Path $root "Boundless-Worker.ps1"
+try {
+    Copy-Item -LiteralPath $SourcePath -Destination $worker -ErrorAction Stop
+    if (((Get-Item -LiteralPath $worker -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Staged worker was a reparse point."
+    }
+    Assert-BoundlessAdminOnlyAcl -Path $worker | Out-Null
+    if ((Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash -cne $ExpectedSha256.ToUpperInvariant()) {
+        throw "Staged worker hash mismatch."
+    }
+    # Call the script in this process so the existing elevated process identity,
+    # cancellation checks, owned child job and cleanup lifetime remain unchanged.
+    $global:LASTEXITCODE = 0
+    & $worker
+    $workerExitCode = $global:LASTEXITCODE
+}
+finally {
+    if (Test-Path -LiteralPath $worker) { [IO.File]::Delete($worker) }
+    [IO.Directory]::Delete($root)
+}
+exit $workerExitCode
+} -SourcePath '__SOURCE_PATH__' -ExpectedSha256 '__SOURCE_SHA256__'
+'@
+    $source = $source.Replace("__SECURED_DIRECTORY_FUNCTION__", (
+        Get-Command New-BoundlessSecuredDirectoryAtomic -CommandType Function -ErrorAction Stop
+    ).Definition)
+    $source = $source.Replace("__ADMIN_ACL_FUNCTION__", (
+        Get-Command Assert-BoundlessAdminOnlyAcl -CommandType Function -ErrorAction Stop
+    ).Definition)
+    $source = $source.Replace("__SOURCE_PATH__", ([string]$Launch.path).Replace("'", "''"))
+    $source = $source.Replace("__SOURCE_SHA256__", [string]$Launch.sha256)
+    if ((ConvertTo-ProcessArgument -Value $source).Length -gt 30000) {
+        throw "Elevated worker bootstrap exceeded the safe Windows command-line budget."
+    }
+    return $source
 }
 
 function Initialize-BoundlessProcessTreeNativeMethods {
@@ -2494,11 +2600,13 @@ finally {
         $livenessMutexDefinition
     )
     $source = $source.Replace("__PAYLOAD_BASE64__", $payloadBase64)
-    $encodedCommand = ConvertTo-BoundlessCompressedEncodedCommand -Source $source
-    if ($encodedCommand.Length -gt 30000) {
-        throw "The tray quiescence monitor exceeded the safe Windows command-line budget."
-    }
-    return $encodedCommand
+    # A monitor can outlive its coordinator while retaining quiescence. Let it
+    # remove its own exact script only after its existing guardian finally runs.
+    return "try {`n$source`n} finally {`n" + @'
+    [IO.File]::Delete($PSCommandPath)
+    [IO.Directory]::Delete($PSScriptRoot)
+}
+'@
 }
 
 function Start-BoundlessTrayQuiescenceMonitor {
@@ -2544,8 +2652,9 @@ function Start-BoundlessTrayQuiescenceMonitor {
         $handoff.event.Dispose()
         throw "Could not create a unique tray quiescence monitor handshake."
     }
+    $scriptLaunch = $null
     try {
-        $encodedCommand = New-BoundlessTrayQuiescenceMonitorCommand `
+        $source = New-BoundlessTrayQuiescenceMonitorCommand `
             -ExpectedOwnerSid $ExpectedOwnerSid `
             -ExpectedSessionId $ExpectedSessionId `
             -SentinelName $SentinelName `
@@ -2561,7 +2670,8 @@ function Start-BoundlessTrayQuiescenceMonitor {
             -InstallerTransactionMutexName $InstallerTransactionMutexName `
             -FixtureProcessId $FixtureProcessId `
             -FixtureProcessName $FixtureProcessName
-        $arguments = @("-NoProfile", "-EncodedCommand", $encodedCommand)
+        $scriptLaunch = New-BoundlessScriptLaunch -Source $source
+        $arguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $scriptLaunch.path)
         $process = Start-Process `
             -FilePath (Resolve-CurrentPowerShellExecutable) `
             -ArgumentList (@($arguments | ForEach-Object { ConvertTo-ProcessArgument -Value $_ }) -join " ") `
@@ -2569,6 +2679,7 @@ function Start-BoundlessTrayQuiescenceMonitor {
             -PassThru
         return [pscustomobject]@{
             process = $process
+            script_launch = $scriptLaunch
             ready_event = $readyEvent
             handoff_event = $handoff.event
             heartbeat_event = $heartbeat.event
@@ -2579,6 +2690,7 @@ function Start-BoundlessTrayQuiescenceMonitor {
         }
     }
     catch {
+        Remove-BoundlessScriptLaunch -Launch $scriptLaunch
         $readyEvent.Dispose()
         $handoff.event.Dispose()
         $heartbeat.event.Dispose()
@@ -3053,7 +3165,11 @@ function Stop-BoundlessTrayQuiescenceMonitorProcess {
         $Monitor.handoff_event.Dispose()
         $Monitor.heartbeat_event.Dispose()
         $Monitor.ready_event.Dispose()
+        $exited = $Monitor.process.HasExited
         $Monitor.process.Dispose()
+        if ($exited -and $null -ne $Monitor.PSObject.Properties["script_launch"]) {
+            Remove-BoundlessScriptLaunch -Launch $Monitor.script_launch
+        }
     }
 }
 
@@ -3065,6 +3181,8 @@ function Close-BoundlessTrayQuiescenceMonitorHandles {
     $Monitor.heartbeat_event.Dispose()
     $Monitor.ready_event.Dispose()
     $Monitor.process.Dispose()
+    # This path hands off to a live independent guardian. Its finalizer owns
+    # script cleanup after the installer transaction can safely release it.
 }
 
 function Start-BoundlessTrayQuiescenceTakeoverMonitor {
@@ -5291,16 +5409,8 @@ exit $exitCode
     ).Definition
     $source = $source.Replace("__SECURED_DIRECTORY_FUNCTION__", $securedDirectoryFunction)
     $source = $source.Replace("__PAYLOAD_BASE64__", $payloadBase64)
-    $encodedCommand = ConvertTo-BoundlessCompressedEncodedCommand -Source $source
-    # CreateProcess limits the complete command line to 32,767 UTF-16 code
-    # units. Keep more than 2 KiB for the PowerShell host path and switches.
-    $encodedCommandBudget = 30500
-    if ($encodedCommand.Length -gt $encodedCommandBudget) {
-        throw "The bounded elevated install command exceeded the safe Windows command-line budget ($($encodedCommand.Length) > $encodedCommandBudget)."
-    }
     return [pscustomobject]@{
         source = $source
-        encoded_command = $encodedCommand
         installer_sha256 = $payload.installer_sha256
         installer_source_package_name = $installerSourcePackageName
         helper_sha256 = $payload.helper_sha256
@@ -5334,6 +5444,7 @@ function Invoke-BoundlessMsi {
     }
     $controlEvent = New-BoundlessInstallerControlEvent -UserSid $Sid
     $process = $null
+    $scriptLaunch = $null
     $treeClosureState = [pscustomobject]@{ confirmed = $false }
     try {
         $elevatedCommandArgs = @{
@@ -5355,12 +5466,14 @@ function Invoke-BoundlessMsi {
             TimeoutSeconds = $TimeoutSeconds
         }
         $elevatedCommand = New-BoundlessElevatedInstallCommand @elevatedCommandArgs
+        $scriptLaunch = New-BoundlessScriptLaunch -Source $elevatedCommand.source
+        $bootstrap = New-BoundlessElevatedScriptBootstrap -Launch $scriptLaunch
         $arguments = @(
             "-NoProfile",
             "-ExecutionPolicy",
             "Bypass",
-            "-EncodedCommand",
-            $elevatedCommand.encoded_command
+            "-Command",
+            $bootstrap
         )
 
         $startArgs = @{
@@ -5468,6 +5581,7 @@ function Invoke-BoundlessMsi {
             }
         }
         $controlEvent.event.Dispose()
+        Remove-BoundlessScriptLaunch -Launch $scriptLaunch
     }
 
     # The elevated phase can launch MSI only after the bounded non-forced
@@ -9700,7 +9814,95 @@ function Start-BoundlessLegacyInstallMigration {
     }
 }
 
+function Invoke-BoundlessScriptLaunchFixture {
+    $launch = New-BoundlessScriptLaunch -Source "Write-Output 'boundless_worker_fixture'; exit 23"
+    $process = $null
+    $quotedPath = Join-Path $launch.root "Boundless Worker 'quoted' `$value.ps1"
+    try {
+        $fileArguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $launch.path)
+        $process = Start-Process -FilePath (Resolve-CurrentPowerShellExecutable) `
+            -ArgumentList (@($fileArguments | ForEach-Object { ConvertTo-ProcessArgument $_ }) -join " ") `
+            -WindowStyle Hidden -PassThru
+        if (-not $process.WaitForExit(10000) -or $process.ExitCode -ne 23) {
+            throw "Plain worker -File launch did not preserve its exit code."
+        }
+        $process.Dispose()
+        $process = $null
+
+        Copy-Item -LiteralPath $launch.path -Destination $quotedPath
+        $bootstrapLaunch = [pscustomobject]@{ path = $quotedPath; sha256 = $launch.sha256 }
+        $bootstrap = New-BoundlessElevatedScriptBootstrap -Launch $bootstrapLaunch
+        if ($bootstrap -match 'EncodedCommand|GZipStream|scriptblock\]::Create') {
+            throw "Elevated bootstrap contained an opaque executable-source launcher."
+        }
+
+        # Exercise the production copy/hash/execute/finally path without UAC or
+        # machine writes. Only the token gate, stage parent and fixture ACL are
+        # substituted; production source remains admin-only and hash-pinned.
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $bootstrap = $bootstrap.Replace(
+            'if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))',
+            'if ($false)'
+        ).Replace(
+            '$parent = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)',
+            ('$parent = ''{0}''' -f $launch.root.Replace("'", "''"))
+        ).Replace(
+            'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)',
+            "O:${sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$sid)"
+        ).Replace(
+            '$allowedSids = @("S-1-5-18", "S-1-5-32-544")',
+            ('$allowedSids = @("S-1-5-18", "S-1-5-32-544", "{0}")' -f $sid)
+        )
+        foreach ($mutated in @($false, $true)) {
+            if ($mutated) { [IO.File]::WriteAllText($quotedPath, "exit 24") }
+            $arguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $bootstrap)
+            $process = Start-Process -FilePath (Resolve-CurrentPowerShellExecutable) `
+                -ArgumentList (@($arguments | ForEach-Object { ConvertTo-ProcessArgument $_ }) -join " ") `
+                -WindowStyle Hidden -PassThru
+            if (-not $process.WaitForExit(10000)) { throw "Worker bootstrap fixture timed out." }
+            $expectedExitCode = if ($mutated) { 1 } else { 23 }
+            if ($process.ExitCode -ne $expectedExitCode) {
+                throw "Worker bootstrap fixture returned $($process.ExitCode), expected $expectedExitCode (mutated=$mutated)."
+            }
+            $process.Dispose()
+            $process = $null
+            if (@(Get-ChildItem -LiteralPath $launch.root -Directory -Force).Count -ne 0) {
+                throw "Worker bootstrap fixture retained its staged directory after completion."
+            }
+        }
+
+        [IO.File]::WriteAllText($launch.path, "Start-Sleep -Seconds 30")
+        $process = Start-Process -FilePath (Resolve-CurrentPowerShellExecutable) `
+            -ArgumentList (@($fileArguments | ForEach-Object { ConvertTo-ProcessArgument $_ }) -join " ") `
+            -WindowStyle Hidden -PassThru
+        $guardianId = $process.Id
+        Close-BoundlessTrayQuiescenceMonitorHandles -Monitor ([pscustomobject]@{
+            process = $process
+            script_launch = $launch
+            handoff_event = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset)
+            heartbeat_event = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset)
+            ready_event = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset)
+        })
+        $process = Get-Process -Id $guardianId -ErrorAction Stop
+        if (-not (Test-Path -LiteralPath $launch.path)) {
+            throw "Live guardian handoff deleted its worker script before completion."
+        }
+    }
+    finally {
+        if ($null -ne $process) {
+            if (-not $process.HasExited) {
+                Stop-BoundlessProcessBoundary -Process $process -TimeoutMilliseconds 5000
+            }
+            $process.Dispose()
+        }
+        if (Test-Path -LiteralPath $quotedPath) { [IO.File]::Delete($quotedPath) }
+        Remove-BoundlessScriptLaunch -Launch $launch
+    }
+    if (Test-Path -LiteralPath $launch.root) { throw "Worker source fixture cleanup did not finish." }
+}
+
 function Invoke-InstallHelperSelfTest {
+    Invoke-BoundlessScriptLaunchFixture
     Assert-WindowsServiceExecutablePathFixtures
     $validSid = "S-1-5-21-1-2-3-1001"
     $valid = [pscustomobject]@{
@@ -10501,8 +10703,11 @@ public static class BoundlessInstallNativeMethods
         start_pending_service_recovery_fixture = "passed"
         failed_msi_service_recovery_fixture = "passed"
         elevated_install_result_fixture = "passed"
-        elevated_in_memory_command_fixture = "passed"
-        elevated_command_length = $elevatedCommand.encoded_command.Length
+        elevated_worker_script_fixture = "passed"
+        worker_file_launch_fixture = "passed"
+        worker_bootstrap_hash_rejection_fixture = "passed"
+        worker_bootstrap_cleanup_fixture = "passed"
+        worker_guardian_script_lifetime_fixture = "passed"
         elevated_error_trap_fixture = "passed"
         helper_startup_anchor_fixture = "passed"
         installer_anchor_fixture = "passed"

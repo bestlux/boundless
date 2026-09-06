@@ -460,6 +460,24 @@ if (
 ) {
     throw "Tray quiescence monitoring must use direct token identity, heartbeat, and authoritative MSI-idle evidence."
 }
+$monitorLaunchSource = Get-PowerShellFunctionSource `
+    -Path $installScript `
+    -Name 'Start-BoundlessTrayQuiescenceMonitor'
+$workerBootstrapSource = Get-PowerShellFunctionSource `
+    -Path $installScript `
+    -Name 'New-BoundlessElevatedScriptBootstrap'
+if (
+    $monitorLaunchSource -notmatch '"-File"' -or
+    $monitorLaunchSource -match 'EncodedCommand' -or
+    $invokeMsiSource -notmatch 'New-BoundlessElevatedScriptBootstrap' -or
+    $invokeMsiSource -match 'EncodedCommand' -or
+    $workerBootstrapSource -notmatch 'Staged worker hash mismatch' -or
+    $workerBootstrapSource -notmatch 'Assert-BoundlessAdminOnlyAcl -Path \$root -RequireProtected \$true' -or
+    $workerBootstrapSource -match '&\s+\$SourcePath' -or
+    (Get-Content -LiteralPath $installScript -Raw) -match 'function ConvertTo-BoundlessCompressedEncodedCommand|IO\.Compression\.GZipStream'
+) {
+    throw "Worker launch must use inspectable scripts and copy/hash verification before executing privileged source."
+}
 $serviceStopSource = Get-PowerShellFunctionSource `
     -Path $installScript `
     -Name 'Stop-BoundlessServiceForUpgrade'
