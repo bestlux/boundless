@@ -437,6 +437,22 @@ impl InputBrokerRelay {
         Self::attachment_fresh(&self.lock(), now)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn authorizes_admin_input_resume(
+        &self,
+        client: &ipc_api::client_identity::ControlClientIdentity,
+    ) -> bool {
+        let inner = self.lock();
+        Self::attachment_fresh(&inner, Instant::now())
+            && !inner.input_paused
+            && inner.attachment.as_ref().is_some_and(|attachment| {
+                client.process_id == Some(attachment.process.process_id)
+                    && client.process_creation_time == Some(attachment.process.creation_time)
+                    && client.user_sid.as_deref() == Some(attachment.process.user_sid.as_str())
+                    && client.session_id == Some(attachment.process.session_id)
+            })
+    }
+
     pub(crate) fn attachment(&self) -> Option<InputBrokerAttachment> {
         self.lock().attachment.clone()
     }
@@ -952,6 +968,48 @@ fn release_events_for_pressed_state(inner: &InputBrokerRelayInner) -> Vec<InputE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn admin_input_resume_requires_fresh_unpaused_exact_broker_incarnation() {
+        let relay = InputBrokerRelay::default();
+        let client = ipc_api::client_identity::ControlClientIdentity {
+            process_id: Some(17),
+            process_creation_time: Some(1234),
+            user_sid: Some("S-1-5-21-1-2-3-1001".into()),
+            session_id: Some(2),
+        };
+        assert!(!relay.authorizes_admin_input_resume(&client));
+        relay.attach(InputBrokerAttachment {
+            broker_token: "test".into(),
+            lock_supported: true,
+            process: InputBrokerProcessIdentity {
+                process_id: 17,
+                creation_time: 1234,
+                user_sid: client.user_sid.clone().unwrap(),
+                session_id: 2,
+            },
+        });
+        assert!(relay.authorizes_admin_input_resume(&client));
+        let mut reused_pid = client.clone();
+        reused_pid.process_creation_time = Some(1235);
+        assert!(!relay.authorizes_admin_input_resume(&reused_pid));
+        let mut other_session = client.clone();
+        other_session.session_id = Some(3);
+        assert!(!relay.authorizes_admin_input_resume(&other_session));
+        let mut other_user = client.clone();
+        other_user.user_sid = Some("S-1-5-18".into());
+        assert!(!relay.authorizes_admin_input_resume(&other_user));
+        relay.set_input_paused(true);
+        assert!(!relay.authorizes_admin_input_resume(&client));
+        relay.set_input_paused(false);
+        assert!(relay.authorizes_admin_input_resume(&client));
+        relay.lock().last_exchange_at = Some(Instant::now() - INPUT_BROKER_STALE_AFTER);
+        assert!(!relay.authorizes_admin_input_resume(&client));
+        relay.lock().last_exchange_at = Some(Instant::now());
+        relay.lock().attachment = None;
+        assert!(!relay.authorizes_admin_input_resume(&client));
+    }
 
     fn benchmark_frame(events: Vec<InputEvent>) -> PendingInjectInputFrame {
         PendingInjectInputFrame {

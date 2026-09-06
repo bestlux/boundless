@@ -93,6 +93,19 @@ if (-not (Test-Path -LiteralPath $packageWxs)) {
     throw "WiX package source was not found: $packageWxs"
 }
 $packageWxsText = Get-Content -LiteralPath $packageWxs -Raw
+[xml]$adminConsentPackage = $packageWxsText
+$adminConsentNamespaces = [System.Xml.XmlNamespaceManager]::new($adminConsentPackage.NameTable)
+$adminConsentNamespaces.AddNamespace('w', 'http://wixtoolset.org/schemas/v4/wxs')
+$adminConsentAction = $adminConsentPackage.SelectSingleNode('//w:CustomAction[@Id="RemoveAdministratorInputConsent"]', $adminConsentNamespaces)
+$adminConsentSequence = $adminConsentPackage.SelectSingleNode('//w:InstallExecuteSequence/w:Custom[@Action="RemoveAdministratorInputConsent"]', $adminConsentNamespaces)
+if ($null -eq $adminConsentAction -or $null -eq $adminConsentSequence -or
+    $adminConsentAction.FileRef -cne 'InputInjectorBinaryFile' -or
+    $adminConsentAction.ExeCommand -cne '--remove-persistent-consent' -or
+    $adminConsentAction.Execute -cne 'deferred' -or $adminConsentAction.Impersonate -cne 'no' -or
+    $adminConsentAction.Return -cne 'check' -or $adminConsentSequence.Before -cne 'RemoveFiles' -or
+    $adminConsentSequence.Condition -cne 'REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE') {
+    throw 'Administrator input consent cleanup must use the installed helper only on real uninstall, before file removal, under the MSI service token.'
+}
 if ($packageWxsText -notmatch 'AllowSameVersionUpgrades="yes"') {
     throw "Package.wxs must allow same-version dogfood upgrades."
 }

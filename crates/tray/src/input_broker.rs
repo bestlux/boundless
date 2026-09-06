@@ -1617,6 +1617,8 @@ async fn run_input_broker_session(
     let broker_token = attach.broker_token;
     let delivery_epoch = attach.delivery_epoch;
 
+    elevated_input_controller.request_resume();
+
     let mut input_client = client.clone();
     let display_session = crate::session_display::SessionDisplayTask::start(client.clone(), broker_token.clone());
     let clipboard_task = tokio::spawn(clipboard_broker_supervisor_loop(

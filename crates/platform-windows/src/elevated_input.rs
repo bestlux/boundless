@@ -174,8 +174,9 @@ pub fn launch_explicit() -> Result<ExplicitInjectorLaunch> {
     );
     let pipe_name = format!("{PIPE_PREFIX}-{}-{launch_nonce}", tray.session_id);
     let endpoint = format!("npipe://./pipe/{pipe_name}");
+    let service_pid = crate::admin_input::service_process_id()?;
     let parameters = format!(
-        "--pipe-name {pipe_name} --launch-nonce {launch_nonce} --origin-pid {} --origin-sid {} --origin-session {}",
+        "--pipe-name {pipe_name} --launch-nonce {launch_nonce} --origin-pid {} --origin-sid {} --origin-session {} --persist-consent --service-pid {service_pid}",
         tray.process_id, tray.user_sid, tray.session_id
     );
 
@@ -213,6 +214,42 @@ pub fn launch_explicit() -> Result<ExplicitInjectorLaunch> {
         launch_nonce,
         signature_trust: signature_trust(helper_trust),
     })
+}
+
+pub(crate) fn launch_from_service(
+    reply: ipc_api::boundless::v1::AdminInputResumeReply,
+) -> Result<ExplicitInjectorLaunch> {
+    let tray = current_process_identity()?;
+    let helper = process_identity(reply.process_id)?;
+    validate_injector_pair(&tray, &helper, tray.process_id)?;
+    let expected_endpoint = format!(
+        "npipe://./pipe/{PIPE_PREFIX}-{}-{}",
+        tray.session_id, reply.launch_nonce
+    );
+    if reply.launch_nonce.len() != 64
+        || !reply
+            .launch_nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        || reply.endpoint != expected_endpoint
+    {
+        bail!("service injector launch receipt was invalid");
+    }
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, reply.process_id) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error()).context("open resumed input injector");
+    }
+    Ok(ExplicitInjectorLaunch {
+        process: OwnedProcessHandle(handle),
+        process_id: reply.process_id,
+        endpoint: reply.endpoint,
+        launch_nonce: reply.launch_nonce,
+        signature_trust: combined_signature_trust(&tray, &helper),
+    })
+}
+
+pub(crate) fn direct_input_lane_available_for(sid: &str, session: u32) -> Result<bool> {
+    Ok(direct_input_lane_available_for_identity(sid, session))
 }
 
 /// Returns true only when no elevated injector currently owns this user's
@@ -404,7 +441,7 @@ impl InjectorClient {
     }
 }
 
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, Parser)]
 #[command(name = "boundless-input-injector", version)]
 struct HelperArgs {
     #[arg(long)]
@@ -417,9 +454,19 @@ struct HelperArgs {
     origin_sid: String,
     #[arg(long)]
     origin_session: u32,
+    #[arg(long)]
+    persist_consent: bool,
+    #[arg(long)]
+    require_consent: bool,
+    #[arg(long)]
+    service_pid: Option<u32>,
 }
 
 pub async fn run_helper() -> Result<()> {
+    let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if arguments.len() == 1 && arguments[0] == "--remove-persistent-consent" {
+        return crate::admin_input::remove_consent_for_uninstall();
+    }
     let args = HelperArgs::parse();
     validate_launch_shape(&args)?;
     let helper = current_process_identity().context("resolve elevated injector identity")?;
@@ -434,6 +481,18 @@ pub async fn run_helper() -> Result<()> {
     }
     let _single_instance = InjectorMutex::acquire(&args.origin_sid, args.origin_session)?;
     let parent = open_parent_watch(args.origin_pid)?;
+    let service_parent = if let Some(pid) = args.service_pid {
+        let guard = open_parent_watch(pid)?;
+        if crate::admin_input::service_process_id()? != pid {
+            bail!("input injector service ownership changed");
+        }
+        Some(guard)
+    } else {
+        None
+    };
+    if args.require_consent && !crate::admin_input::consent_enabled(&args.origin_sid)? {
+        bail!("persistent administrator-input consent was revoked");
+    }
     let signature_trust = combined_signature_trust(&tray, &helper);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let _shutdown_window =
@@ -444,6 +503,8 @@ pub async fn run_helper() -> Result<()> {
         helper,
         launch_nonce: args.launch_nonce,
         signature_trust,
+        persist_consent: args.persist_consent,
+        require_consent: args.require_consent || args.persist_consent,
         state: Mutex::new(InjectorRuntimeState {
             created_at: Instant::now(),
             last_activity: Instant::now(),
@@ -468,7 +529,10 @@ pub async fn run_helper() -> Result<()> {
                 .max_decoding_message_size(INJECTOR_MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(INJECTOR_MAX_MESSAGE_BYTES),
         )
-        .serve_with_incoming_shutdown(incoming, watchdog(parent, watchdog_runtime, shutdown_rx))
+        .serve_with_incoming_shutdown(
+            incoming,
+            watchdog(parent, service_parent, watchdog_runtime, shutdown_rx),
+        )
         .await
         .context("serve elevated injector pipe")?;
     let mut state = runtime.lock();
@@ -477,6 +541,12 @@ pub async fn run_helper() -> Result<()> {
 }
 
 fn validate_launch_shape(args: &HelperArgs) -> Result<()> {
+    if (args.persist_consent && args.require_consent)
+        || ((args.persist_consent || args.require_consent)
+            && args.service_pid.is_none_or(|pid| pid == 0))
+    {
+        bail!("persistent input injector requires one consent mode and an installed service owner");
+    }
     if args.origin_pid == 0 || args.origin_session == 0 {
         bail!("elevated injector requires a live interactive origin");
     }
@@ -504,6 +574,8 @@ struct InjectorRuntime {
     origin: WindowsProcessIdentity,
     helper: WindowsProcessIdentity,
     launch_nonce: String,
+    persist_consent: bool,
+    require_consent: bool,
     signature_trust: InputInjectorSignatureTrust,
     state: Mutex<InjectorRuntimeState>,
     shutdown_tx: watch::Sender<bool>,
@@ -644,6 +716,17 @@ impl InputInjectorService for InjectorServiceImpl {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
+        if self.runtime.persist_consent {
+            crate::admin_input::write_consent(&self.runtime.origin.user_sid, true).map_err(
+                |_| Status::failed_precondition("administrator-input choice could not be saved"),
+            )?;
+        } else if self.runtime.require_consent
+            && !crate::admin_input::consent_enabled(&self.runtime.origin.user_sid).unwrap_or(false)
+        {
+            return Err(Status::permission_denied(
+                "administrator-input choice was revoked",
+            ));
+        }
         state.attachment_token = Some(token.clone());
         state.last_activity = Instant::now();
         Ok(Response::new(InputInjectorAttachReply {
@@ -787,6 +870,7 @@ fn cleanup_injector(injector: &mut TrackedWindowsInput, max_attempts: usize) -> 
 
 async fn watchdog(
     parent: ParentWatchHandle,
+    service_parent: Option<ParentWatchHandle>,
     runtime: Arc<InjectorRuntime>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -794,14 +878,19 @@ async fn watchdog(
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                let parent_exited = parent.has_exited().unwrap_or(true);
+                let parent_exited = parent.has_exited().unwrap_or(true)
+                    || service_parent.as_ref().is_some_and(|service| service.has_exited().unwrap_or(true));
                 let expired = {
                     let state = runtime.lock();
                     let timeout = if state.attachment_token.is_some() { HEARTBEAT_TIMEOUT } else { ATTACH_TIMEOUT };
                     let observed = if state.attachment_token.is_some() { state.last_activity } else { state.created_at };
                     observed.elapsed() >= timeout
                 };
-                if parent_exited || expired {
+                let consent_revoked = runtime.require_consent
+                    && (runtime.lock().attachment_token.is_some() || !runtime.persist_consent)
+                    && !crate::admin_input::consent_enabled(&runtime.origin.user_sid).unwrap_or(false);
+                let session_changed = crate::runtime::active_console_session_id() != Some(runtime.origin.session_id);
+                if parent_exited || expired || consent_revoked || session_changed {
                     let mut state = runtime.lock();
                     let _ = cleanup_injector(&mut state.injector, CLEANUP_ATTEMPTS);
                     runtime.shutdown_tx.send_replace(true);
@@ -834,7 +923,7 @@ fn combined_signature_trust(
     }
 }
 
-fn signature_trust(trust: ImageTrustState) -> InputInjectorSignatureTrust {
+pub(crate) fn signature_trust(trust: ImageTrustState) -> InputInjectorSignatureTrust {
     match trust {
         ImageTrustState::Valid => InputInjectorSignatureTrust::Valid,
         ImageTrustState::UnsignedDogfood => InputInjectorSignatureTrust::UnsignedDogfood,
@@ -963,8 +1052,20 @@ mod tests {
             origin_pid: 42,
             origin_sid: "S-1-5-21-1".to_string(),
             origin_session: 1,
+            persist_consent: false,
+            require_consent: false,
+            service_pid: None,
         };
         validate_launch_shape(&base).expect("valid launch shape");
+        let mut persistent = base.clone();
+        persistent.persist_consent = true;
+        assert!(validate_launch_shape(&persistent).is_err());
+        persistent.service_pid = Some(99);
+        validate_launch_shape(&persistent).expect("explicit persistence has a service owner");
+        persistent.require_consent = true;
+        assert!(validate_launch_shape(&persistent).is_err());
+        persistent.persist_consent = false;
+        validate_launch_shape(&persistent).expect("resume requires preexisting consent");
         let mut short = base;
         short.launch_nonce = "abc".to_string();
         assert!(validate_launch_shape(&short).is_err());

@@ -157,6 +157,19 @@ $InstallerPath = (Resolve-Path -LiteralPath $InstallerPath).Path
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $database = $installer.OpenDatabase($InstallerPath, 0)
 
+Set-MsiSingleRow -Database $database -Sql "SELECT Type, Source, Target FROM CustomAction WHERE Action = 'RemoveAdministratorInputConsent'" -ColumnCount 3 -Label 'administrator input cleanup action' -VariableName 'adminConsentAction'
+Assert-Equals -Actual $adminConsentAction[0] -Expected '3090' -Label 'AdminConsent.ActionType'
+Assert-Equals -Actual $adminConsentAction[1] -Expected 'InputInjectorBinaryFile' -Label 'AdminConsent.Source'
+Assert-Equals -Actual $adminConsentAction[2] -Expected '--remove-persistent-consent' -Label 'AdminConsent.Target'
+Set-MsiSingleRow -Database $database -Sql "SELECT Condition, Sequence FROM InstallExecuteSequence WHERE Action = 'RemoveAdministratorInputConsent'" -ColumnCount 2 -Label 'administrator input cleanup sequence' -VariableName 'adminConsentSequence'
+Assert-Equals -Actual $adminConsentSequence[0] -Expected 'REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE' -Label 'AdminConsent.UninstallOnlyCondition'
+Set-MsiSingleRow -Database $database -Sql "SELECT Sequence FROM InstallExecuteSequence WHERE Action = 'RemoveFiles'" -ColumnCount 1 -Label 'RemoveFiles sequence' -VariableName 'adminRemoveFilesSequence'
+Set-MsiSingleRow -Database $database -Sql "SELECT Sequence FROM InstallExecuteSequence WHERE Action = 'StopServices'" -ColumnCount 1 -Label 'StopServices sequence' -VariableName 'adminStopServicesSequence'
+if ([int]$adminConsentSequence[1] -ge [int]$adminRemoveFilesSequence[0] -or
+    [int]$adminConsentSequence[1] -le [int]$adminStopServicesSequence[0]) {
+    throw 'Administrator input consent cleanup must follow service stop and precede removal of its installed helper.'
+}
+
 Set-MsiSingleRow -Database $database -Sql "SELECT Property, Value FROM Property WHERE Property = 'SecureCustomProperties'" -ColumnCount 2 -Label "SecureCustomProperties" -VariableName "secureRow"
 $secureCustomProperties = [string]@($secureRow)[1]
 if (($secureCustomProperties -split ';') -notcontains "BOUNDLESS_ALLOWED_USER_SID") {
@@ -272,6 +285,9 @@ $summary = [ordered]@{
     input_injector_binary_file = $inputInjectorFile[0]
     input_injector_close_target = $inputInjectorClose[1]
     input_injector_close_terminate_exit_code = [int]$inputInjectorClose[7]
+    admin_input_consent_cleanup_type = [int]$adminConsentAction[0]
+    admin_input_consent_cleanup_condition = $adminConsentSequence[0]
+    admin_input_consent_cleanup_sequence = [int]$adminConsentSequence[1]
     install_helper_file = $installHelperFile[0]
     daemon_status_fixture_file = $statusFixtureFile[0]
     install_directory_parent = $installDir[0]

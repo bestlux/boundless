@@ -767,6 +767,21 @@ service InputInjectorService {
   rpc ReleaseAndShutdown(InputInjectorReleaseAndShutdownRequest) returns (InputInjectorControlReply);
 }
 
+// Installed-service-only local setup/resume surface. The actual input remains
+// on the per-launch injector pipe; no executable, token, or user is supplied.
+message AdminInputStatusReply { bool enabled = 1; }
+message AdminInputResumeReply {
+  uint32 process_id = 1;
+  string endpoint = 2;
+  string launch_nonce = 3;
+  InputInjectorSignatureTrust signature_trust = 4;
+}
+service AdminInputService {
+  rpc GetStatus(Empty) returns (AdminInputStatusReply);
+  rpc Resume(Empty) returns (AdminInputResumeReply);
+  rpc Disable(Empty) returns (AdminInputStatusReply);
+}
+
 service PairingService {
   rpc CreateCode(PairCreateCodeRequest) returns (PairCreateCodeReply);
   rpc Join(PairJoinRequest) returns (PairJoinReply);

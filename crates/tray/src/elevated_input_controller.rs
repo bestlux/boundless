@@ -1,5 +1,6 @@
 const ELEVATED_INPUT_APPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
 const ELEVATED_INPUT_CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const ELEVATED_INPUT_RESUME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const ELEVATED_INPUT_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const ELEVATED_INPUT_SHUTDOWN_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -11,6 +12,8 @@ struct ElevatedInputControllerStatus {
     helper_version: String,
     direct_fallback_safe: bool,
     direct_recovery_cleanup_required: bool,
+    persistent_enabled: bool,
+    resuming: bool,
 }
 
 impl Default for ElevatedInputControllerStatus {
@@ -23,6 +26,8 @@ impl Default for ElevatedInputControllerStatus {
             helper_version: String::new(),
             direct_fallback_safe: true,
             direct_recovery_cleanup_required: false,
+            persistent_enabled: false,
+            resuming: false,
         }
     }
 }
@@ -64,6 +69,8 @@ enum ElevatedInputActivationResult {
 
 enum ElevatedInputControllerCommand {
     Enable,
+    Resume,
+    Revoke,
     Activate(std::sync::mpsc::Sender<bool>),
     Apply {
         events: Vec<core_input::InputEvent>,
@@ -96,7 +103,12 @@ struct ElevatedInputControllerInner {
 }
 
 impl ElevatedInputController {
+    #[cfg(test)]
     fn start() -> anyhow::Result<Self> {
+        Self::start_for_endpoint(String::new())
+    }
+
+    fn start_for_endpoint(endpoint: String) -> anyhow::Result<Self> {
         let (command_tx, command_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let status = std::sync::Arc::new(std::sync::Mutex::new(
@@ -106,7 +118,7 @@ impl ElevatedInputController {
         let worker = std::thread::Builder::new()
             .name("boundless-elevated-input-controller".to_string())
             .spawn(move || {
-                elevated_input_controller_worker(command_rx, worker_status);
+                elevated_input_controller_worker(command_rx, worker_status, endpoint);
                 let _ = done_tx.send(());
             })
             .context("spawn elevated input controller")?;
@@ -136,6 +148,7 @@ impl ElevatedInputController {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !status.direct_fallback_safe
+                || status.resuming
                 || status.direct_recovery_cleanup_required
                 || !matches!(
                     status.state,
@@ -166,6 +179,12 @@ impl ElevatedInputController {
             });
             false
         }
+    }
+
+    /// A fresh broker attachment permits one best-effort resume of saved local
+    /// consent. This path never invokes ShellExecute/runas or prompts for UAC.
+    fn request_resume(&self) {
+        let _ = self.inner.commands.send(ElevatedInputControllerCommand::Resume);
     }
 
     fn activate_if_ready(&self) -> ElevatedInputActivationResult {
@@ -238,7 +257,10 @@ impl ElevatedInputController {
     }
 
     fn request_disable(&self) -> bool {
-        self.disable(false)
+        update_elevated_input_status(&self.inner.status, |status| {
+            status.state = platform_windows::elevated_input::InputInjectorState::Stopping;
+        });
+        self.inner.commands.send(ElevatedInputControllerCommand::Revoke).is_ok()
     }
 
     fn disable_and_wait(&self) -> bool {
@@ -340,6 +362,7 @@ impl Drop for ElevatedInputControllerInner {
 fn elevated_input_controller_worker(
     commands: std::sync::mpsc::Receiver<ElevatedInputControllerCommand>,
     status: std::sync::Arc<std::sync::Mutex<ElevatedInputControllerStatus>>,
+    endpoint: String,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -361,11 +384,38 @@ fn elevated_input_controller_worker(
         let heartbeat_due = platform_windows::elevated_input::INPUT_INJECTOR_HEARTBEAT_INTERVAL
             .saturating_sub(last_heartbeat.elapsed());
         match commands.recv_timeout(heartbeat_due) {
-            Ok(ElevatedInputControllerCommand::Enable) => {
+            Ok(command @ (ElevatedInputControllerCommand::Enable | ElevatedInputControllerCommand::Resume)) => {
+                let explicit = matches!(command, ElevatedInputControllerCommand::Enable);
                 if client.is_some() {
                     continue;
                 }
-                let launch = match platform_windows::elevated_input::launch_explicit() {
+                let current = read_elevated_input_status(&status);
+                if !current.direct_fallback_safe || current.direct_recovery_cleanup_required
+                    || current.state == platform_windows::elevated_input::InputInjectorState::Stopping {
+                    continue;
+                }
+                let saved_consent = saved_admin_input_consent();
+                let saved_consent = match saved_consent {
+                    Ok(saved) => saved,
+                    Err(_) => {
+                        update_elevated_input_status(&status, |status| {
+                            status.state = platform_windows::elevated_input::InputInjectorState::Unavailable;
+                            status.reason = platform_windows::elevated_input::InputInjectorReason::IpcUnavailable;
+                        });
+                        continue;
+                    }
+                };
+                update_elevated_input_status(&status, |status| { status.persistent_enabled = saved_consent; });
+                let Some(start_mode) = injector_start_mode(explicit, saved_consent) else { continue; };
+                update_elevated_input_status(&status, |status| { status.resuming = saved_consent; });
+                let launch_result = if start_mode == InjectorStartMode::SavedChoice {
+                    run_elevated_input_operation(&runtime, ELEVATED_INPUT_RESUME_TIMEOUT,
+                        platform_windows::admin_input::resume(&endpoint))
+                        .map_err(anyhow::Error::from).and_then(|result| result)
+                } else {
+                    platform_windows::elevated_input::launch_explicit()
+                };
+                let launch = match launch_result {
                     Ok(launch) => launch,
                     Err(error) => {
                         let reason = classify_injector_launch_error(&error);
@@ -380,6 +430,7 @@ fn elevated_input_controller_worker(
                             status.reason = reason;
                             status.direct_fallback_safe = true;
                             status.direct_recovery_cleanup_required = false;
+                            status.resuming = false;
                         });
                         continue;
                     }
@@ -390,13 +441,18 @@ fn elevated_input_controller_worker(
                 )) {
                     Ok(connected) => {
                         let connected_status = connected.status().clone();
+                        let canceled = read_elevated_input_status(&status).state
+                            == platform_windows::elevated_input::InputInjectorState::Stopping;
                         update_elevated_input_status(&status, |status| {
-                            status.state = platform_windows::elevated_input::InputInjectorState::ReadyPendingIdle;
+                            status.state = if canceled { platform_windows::elevated_input::InputInjectorState::Stopping }
+                                else { platform_windows::elevated_input::InputInjectorState::ReadyPendingIdle };
                             status.reason = connected_status.reason;
                             status.signature_trust = connected_status.signature_trust;
                             status.helper_version = connected_status.helper_version;
                             status.direct_fallback_safe = true;
                             status.direct_recovery_cleanup_required = false;
+                            status.persistent_enabled = true;
+                            status.resuming = false;
                         });
                         client = Some(connected);
                         last_heartbeat = std::time::Instant::now();
@@ -411,6 +467,7 @@ fn elevated_input_controller_worker(
                             // not have accepted input.
                             status.direct_fallback_safe = true;
                             status.direct_recovery_cleanup_required = false;
+                            status.resuming = false;
                         });
                     }
                 }
@@ -478,12 +535,33 @@ fn elevated_input_controller_worker(
                     let _ = reply.send(stopped);
                 }
             }
+            Ok(ElevatedInputControllerCommand::Revoke) => {
+                let _ = stop_elevated_input_client(&runtime, &status, &mut client);
+                let revoked = matches!(run_elevated_input_operation(&runtime, ELEVATED_INPUT_CONTROL_TIMEOUT,
+                    platform_windows::admin_input::disable(&endpoint)), Ok(Ok(())));
+                update_elevated_input_status(&status, |status| {
+                    status.resuming = false;
+                    if revoked { status.persistent_enabled = false; }
+                    else {
+                        status.state = platform_windows::elevated_input::InputInjectorState::Unavailable;
+                        status.reason = platform_windows::elevated_input::InputInjectorReason::IpcUnavailable;
+                    }
+                });
+            }
             Ok(ElevatedInputControllerCommand::Shutdown(reply)) => {
                 let _ = stop_elevated_input_client(&runtime, &status, &mut client);
                 let _ = reply.send(());
                 break;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // A lost attachment reply can follow a successfully persisted
+                // choice. Keep revocation available even after that uncertain
+                // setup result, and reflect changes made by another session.
+                if let Ok(saved) = saved_admin_input_consent() {
+                    update_elevated_input_status(&status, |status| {
+                        status.persistent_enabled = saved;
+                    });
+                }
                 if let Some(active) = client.as_mut() {
                     let heartbeat = run_elevated_input_operation(
                         &runtime,
@@ -506,6 +584,20 @@ fn elevated_input_controller_worker(
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InjectorStartMode { ExplicitConsent, SavedChoice }
+
+fn saved_admin_input_consent() -> anyhow::Result<bool> {
+    let sid = platform_windows::runtime::current_user_sid_string()?;
+    platform_windows::admin_input::consent_enabled(&sid)
+}
+
+fn injector_start_mode(explicit: bool, saved_consent: bool) -> Option<InjectorStartMode> {
+    if saved_consent { Some(InjectorStartMode::SavedChoice) }
+    else if explicit { Some(InjectorStartMode::ExplicitConsent) }
+    else { None }
 }
 
 fn run_elevated_input_operation<F: std::future::Future>(
@@ -650,6 +742,17 @@ fn classify_injector_launch_error(
 #[cfg(test)]
 mod elevated_input_controller_tests {
     use super::*;
+
+    #[test]
+    fn automatic_resume_and_saved_choice_never_request_another_uac_prompt() {
+        assert_eq!(injector_start_mode(false, false), None);
+        assert_eq!(injector_start_mode(false, true), Some(InjectorStartMode::SavedChoice));
+        assert_eq!(injector_start_mode(true, true), Some(InjectorStartMode::SavedChoice));
+        assert_eq!(injector_start_mode(true, false), Some(InjectorStartMode::ExplicitConsent));
+        // Cancellation writes no saved choice; restart remains inert. Disable
+        // similarly removes the authority that automatic resume requires.
+        assert_eq!(injector_start_mode(false, false), None);
+    }
 
     #[test]
     fn helper_operations_run_and_expire_on_the_controller_thread() {

@@ -103,6 +103,14 @@ impl InputBrokerClientIdentity {
 }
 
 impl AppState {
+    #[cfg(windows)]
+    pub fn authorizes_admin_input_resume(
+        &self,
+        client: &ipc_api::client_identity::ControlClientIdentity,
+    ) -> bool {
+        self.input_broker.authorizes_admin_input_resume(client)
+    }
+
     pub(crate) fn input_broker_relay(&self) -> Arc<InputBrokerRelay> {
         self.input_broker.clone()
     }

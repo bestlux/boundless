@@ -22,6 +22,13 @@
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPNOREPAIR" Value="1" />
     <Property Id="BOUNDLESS_ALLOWED_USER_SID" Secure="yes" />
+    <CustomAction Id="RemoveAdministratorInputConsent"
+      FileRef="InputInjectorBinaryFile" ExeCommand="--remove-persistent-consent"
+      Execute="deferred" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveAdministratorInputConsent" Before="RemoveFiles"
+        Condition='REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    </InstallExecuteSequence>
     <util:CloseApplication
       Id="CloseBoundlessTray"
       Target="boundlesstray.exe"

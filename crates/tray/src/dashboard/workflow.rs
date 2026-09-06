@@ -584,11 +584,16 @@ impl DashboardApp {
                 }
                 ui.label(
                     egui::RichText::new(
-                        "Enable only when you need to control an administrator-launched app. Windows asks each time you enable it for a tray session; the current dogfood build is unsigned, so the prompt identifies an unknown publisher.",
+                        "Enable once on this PC to control administrator-launched apps after restarting Boundless or signing in. Windows asks for permission during setup; the current dogfood helper is unsigned, so the prompt identifies an unknown publisher. Disable here to remove the saved permission.",
                     )
                     .weak()
                     .size(12.0),
                 );
+                if elevated_status.persistent_enabled {
+                    ui.label(egui::RichText::new(if elevated_status.resuming {
+                        "Restoring administrator-app control from your saved choice…"
+                    } else { "Administrator-app control is enabled for future sign-ins" }).weak());
+                }
                 if matches!(elevated_status.state,
                     platform_windows::elevated_input::InputInjectorState::ReadyPendingIdle
                         | platform_windows::elevated_input::InputInjectorState::Active)
@@ -602,13 +607,14 @@ impl DashboardApp {
                 }
 
                 let can_enable = elevated_backend_supported
+                    && !elevated_status.resuming
                     && elevated_status.direct_fallback_safe
                     && matches!(
                         elevated_status.state,
                         platform_windows::elevated_input::InputInjectorState::Off
                             | platform_windows::elevated_input::InputInjectorState::Unavailable
                     );
-                let can_disable = matches!(
+                let can_disable = elevated_status.persistent_enabled || matches!(
                     elevated_status.state,
                     platform_windows::elevated_input::InputInjectorState::Prompting
                         | platform_windows::elevated_input::InputInjectorState::ReadyPendingIdle
@@ -628,7 +634,9 @@ impl DashboardApp {
                             .is_some_and(ElevatedInputController::request_enable);
                         if started {
                             self.push_toast(
-                                "Approve the Windows permission prompt on this PC".to_string(),
+                                if elevated_status.persistent_enabled {
+                                    "Restoring administrator-app control from your saved choice".to_string()
+                                } else { "Approve the Windows permission prompt once on this PC".to_string() },
                                 false,
                             );
                         } else {

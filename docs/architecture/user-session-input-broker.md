@@ -42,7 +42,7 @@ The LocalSystem service remains the trust, pairing, routing, layout, clipboard
 sync, and network authority. The broker is deliberately dumb: capture hands,
 inject hands, read clipboard, write clipboard, no policy.
 
-### v5.0.15 one-user dogfood exception
+### One-user dogfood exception and persistent local consent
 
 The first elevated-input dogfood build may use an unsigned
 `requireAdministrator` injector only under this bounded exception:
@@ -51,13 +51,74 @@ The first elevated-input dogfood build may use an unsigned
   `%ProgramFiles%\Boundless`;
 - the same split-token administrator is both the configured allowed user and
   the account whose elevated applications receive input;
-- the user explicitly enables or launches the injector and Windows displays the
+- the user explicitly enables the injector and Windows displays the
   expected **Unknown Publisher** UAC prompt;
 - tray, CLI, and diagnostics report `unsigned dogfood`, never signed, trusted,
   UIAccess, or production-ready; and
-- cancellation, sign-in, tray relaunch, injector crash, service restart, and
-  automatic retry do not request elevation again. Only another explicit user
-  action may produce another UAC prompt.
+- cancellation and automatic recovery never request elevation again. Only an
+  explicit enable action without saved consent may produce a UAC prompt.
+
+The 2026-09-06 desktop-workflow implementation extends the earlier session-only
+choice into a persisted, revocable local opt-in. After an explicit launch passes
+the existing same-user/session/installed-image handshake, the helper writes the
+allowed user's SID as a DWORD under 64-bit
+`HKLM\SOFTWARE\Boundless\AdministratorInput`. The key has an Administrators
+owner and a protected DACL: SYSTEM and Administrators may modify it; ordinary
+users may read it. The owner is deliberately not the approving user's SID,
+because ownership would let the filtered token rewrite the DACL. A canceled
+prompt or unattached helper records no consent.
+
+On a subsequent fresh tray-broker attachment, the controller requests one
+automatic resume through `AdminInputService` on the existing service pipe. The
+service validates the actual caller PID, creation time, SID, interactive console
+session, medium-integrity token and canonical installed tray path. The daemon
+also requires that exact process incarnation to own a fresh, unpaused broker
+attachment. No executable, token, session, account, or command is supplied by
+the client. The service obtains the current console token with
+`WTSQueryUserToken`, matches its logon LUID to the pinned tray token, validates
+the linked same-user elevated token, and launches only the installed injector
+using `CreateProcessAsUserW`. The child starts suspended; identity and consent
+are rechecked before resume, and its guard terminates the suspended child on
+rejection or unwinding. No credentials, scheduled tasks, whole-tray elevation,
+or LocalSystem desktop process are involved.
+
+The tray authenticates the service through the protected SCM configuration:
+LocalSystem, own-process service, canonical installed executable and running
+PID. The connected named pipe must report that exact server PID and session 0;
+SCM is checked again after connection. Session 0 prevents a desktop pipe
+squatter from exploiting PID reuse, without granting the ordinary user access
+to the LocalSystem process or token. A read-only probe against the existing
+installed service verified this connection path; direct process-token lookup
+from the ordinary user was denied on the same machine.
+
+The resumed helper retains the existing random per-launch handshake, one-lane
+mutex, minimal input/release protocol, heartbeat and held-input cleanup. It
+additionally stops on consent revocation, selected console-session change, or
+service-process exit. Broker detachment stops the current helper while keeping
+the saved choice; a fresh authorized attachment can restore it. A failed resume
+does not fall back to `runas` or create repeated prompts. Explicit Disable stops
+the helper and asks the authenticated service to revoke the saved choice; a
+failed revocation remains visibly unavailable with the saved choice retained.
+
+MSI uninstall runs the installed helper's exact
+`--remove-persistent-consent` operation under the installer service token after
+service stop and before file removal. That operation accepts only LocalSystem
+in the canonical installed helper and removes only this consent key. The
+condition excludes `UPGRADINGPRODUCTCODE`, so major upgrades retain the choice.
+Cleanup failure fails uninstall. If a later uninstall action rolls back after
+consent was already removed, the safe result is disabled administrator input;
+the user must explicitly enable it again. Consent is not restored by rollback.
+
+Focused tests cover caller/session/incarnation rejection, fresh-broker and pause
+gates, protected descriptor ownership, no-prompt resume selection, suspended
+child cancellation/unwind cleanup, and actual named-pipe session rejection.
+These do not qualify successful service-token launch, UAC, sign-out/sign-in,
+upgrade/uninstall rollback, or elevated input on both PCs. Those installed and
+physical checks remain required for this new persistent path.
+
+Native contracts: [CreateProcessAsUserW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw)
+defines token/process creation rights; [registry security](https://learn.microsoft.com/en-us/windows/win32/sysinfo/registry-key-security-and-access-rights)
+defines key security descriptors and ownership rights.
 
 The exception changes only whether this narrow `requireAdministrator` binary
 may be used for one-user dogfood. It does not weaken the PID, token, user,
@@ -306,6 +367,10 @@ Clipboard (service mode with broker attached):
   major upgrade preserves it. Restoring helper availability never restores stale
   input ownership or uncertain held-state receipts; the existing conservative
   release and fresh-handoff requirements still apply.
+- A canceled prompt leaves no new saved choice. Attachment loss closes the
+  current helper; a later fresh attachment may restore existing consent through
+  the service-owned launch path above. Automatic recovery never creates a UAC
+  prompt, and a failed resume never falls back to an explicit elevation launch.
 
 ## Diagnostics
 

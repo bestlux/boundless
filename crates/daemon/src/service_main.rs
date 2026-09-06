@@ -274,8 +274,15 @@ mod service_entry {
         );
 
         let shutdown_monitor = shutdown_rx.clone();
+        let admin_broker = runtime.state.clone();
+        let admin_input = platform_windows::admin_input::AdminInputServiceImpl::new(
+            allowed_user_sid,
+            move |client| admin_broker.authorizes_admin_input_resume(client),
+        )?
+        .into_server();
         let serve = Server::builder()
             .add_service(control_plane)
+            .add_service(admin_input)
             .serve_with_incoming_shutdown(incoming, wait_for_shutdown_request(shutdown_rx));
         tokio::pin!(serve);
         let result = tokio::select! {

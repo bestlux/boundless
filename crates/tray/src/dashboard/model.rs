@@ -148,7 +148,7 @@ impl DashboardApp {
         // eframe has created winit's event loop before invoking the app
         // creator. Registering Raw Input here ensures the input broker is the
         // final owner after winit's generic mouse registration.
-        let elevated_input_controller = ElevatedInputController::start()?;
+        let elevated_input_controller = ElevatedInputController::start_for_endpoint(app_ctx.endpoint.clone())?;
         let input_broker_supervisor = spawn_input_broker_supervisor(
             app_ctx.endpoint.clone(),
             elevated_input_controller.clone(),

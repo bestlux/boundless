@@ -1,4 +1,6 @@
 #[cfg(windows)]
+pub mod admin_input;
+#[cfg(windows)]
 pub mod clipboard_backend;
 #[cfg(windows)]
 pub mod cooperative_shutdown;
