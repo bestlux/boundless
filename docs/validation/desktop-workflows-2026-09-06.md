@@ -1,6 +1,6 @@
 # Desktop workflow verification — 2026-09-06
 
-This record covers the [desktop workflow implementation](../plans/2026-09-06-desktop-workflows.md). Work is in progress; rows below distinguish source tests from installed or physical outcomes.
+This record covers the [desktop workflow implementation](../plans/2026-09-06-desktop-workflows.md) through `4ad7d53`. Implementation and private packaging are complete; rows below distinguish automated evidence from installed or physical outcomes.
 
 ## Starting runtime evidence
 
@@ -22,17 +22,22 @@ These observations qualify that installed build only. They are not acceptance re
 | Display | Interactive-session request, broker identity, lease expiry and cleanup | Integrated as `ce42868`; four daemon receipt/auth/status tests passed again in the fresh checkout; native acquire/expiry/reacquire/cleanup smoke passed in session 1 in the isolated display worktree |
 | Administrator input | Protected consent, authenticated resume, selected-session launch and revocation | Integrated as `1da5c08`; ten focused tests passed again in the fresh checkout; read-only installed-service identity and disposable MSI cleanup-table checks passed in the isolated worker |
 | Shell files | File authority, receipt policy, clipboard supersession, native drag lifecycle and cancellation | Integrated as `756fec6` with native prerequisite `3658a6d`; isolated worker passed 8 daemon, 1 tray, 10 platform tests and explicit private-desktop helper cancellation checks |
-| Integrated Windows build | Workspace format, tests, Clippy; applicable PowerShell smoke; package contracts | First combined quick gate passed 856 tests; review fixes pass workspace Clippy and 865 tests with 8 intentional opt-in skips. Final isolated quick/smoke and package checks are pending |
-| Combined tray | Existing input safety, clipboard status, display acknowledgment, admin recovery and shell/native worker tests | 150 passed, 1 opt-in benchmark ignored with review fixes in the exclusive root target |
-| Packaging scripts | Both Windows PowerShell and installed PowerShell 7 fixture hosts, including native drag helper process-count cases | Passed; the initial Codex-bundled PowerShell host failed to launch a hidden fixture child with access denied, so validation used installed PowerShell 7 and Windows PowerShell |
+| Integrated Windows build | Final `scripts/dev/test-suite.ps1 -Profile quick` at `4ad7d53` in the clean isolated validation checkout | Passed: 871 tests, 8 intentional opt-in skips, formatting, workspace all-target Clippy with warnings denied, and functional measurement contracts |
+| Combined transport | Final extended two-node smoke with memory clipboard and noop input | Passed connectivity, peer restart/reconnect, text, PNG/chunked image and file transfer; native desktop IO is excluded |
+| Native lifetime | Interactive-session display request and private-desktop OLE helper fixtures after first-round integration | Passed acquire/expiry/reacquire/cleanup and helper lease/EOF/crash/shutdown; these modules were unchanged by later corrections |
+| Packaging scripts | Full helper and release-readiness fixtures in PowerShell 7.6.5 and Windows PowerShell 5.1.26100.9278 | Passed at `f400bfb`, integrated unchanged as `4ad7d53`. Defender initially blocked the old compressed encoded monitor launch; readable hash-verified workers corrected the gate. Protection remained enabled with no new detections during final validation |
 | Integration diagnostics and UX | Native helper classification; saved admin choice in both themes with explicit revocation during restore/failure | Native classification and six UI cases passed in the fresh combined checkout; representative dark/light renders inspected; platform/tray all-target Clippy passed |
 
 The conflict fixture images are generated under `artifacts/desktop-workflows/ui/` when `BOUNDLESS_UI_ARTIFACT_DIR` is set. Its test also passed again in the fresh validation checkout. Fixture rendering does not open or mutate the installed application.
 
 The first worktree checks shared a Cargo target directory. That produced demonstrably mixed dependency artifacts across worktrees, so shared-cache compilation results are provisional. Each worker switched to an exclusive target, and integrated validation uses a fresh checkout with its own default target directory. Only those isolated results count toward the final gate.
 
-The [review ledger](desktop-workflows-review-2026-09-06.md) records seven fixed
-findings and the smoke-harness isolation correction. The first extended smoke
+The [review ledger](desktop-workflows-review-2026-09-06.md) records 14 fixed
+findings across three Rust review rounds and the smoke-harness isolation correction.
+The third-round fixes received root regression and full-gate verification; no
+fourth Rust review was run, so clean-review convergence is not claimed. The
+separate installer-launch patch received a clean privilege/lifetime review.
+The first extended smoke
 accessed the real clipboard and input; it failed on an obsolete image-size
 expectation. Subsequent harness runs enforce memory clipboard and noop input
 backends and therefore qualify protocol/state behavior only.
@@ -57,4 +62,32 @@ File receipt remains subject to the receiving user's explicit trusted-peer auto-
 
 ## Package provenance
 
-The final MSI and offline ZIP will be recorded here after the integrated gate, with source identity, package version and checksums. No new installation, publication or physical qualification has occurred during this implementation.
+Private version **5.2.0** contains implementation
+`4ad7d530614b2e77ee38c1b8e6af3af9c1127ee1`. Its separate package checkout at
+`de334608a76b4f14fe7a8d610434148efd41525c` differs only in 22 version/changelog
+metadata files. The locked release build passed for all five executables.
+Tray/injector PE resources and daemon/service/CLI version commands all report
+5.2.0; the latter three do not embed PE version resources.
+
+Artifacts are under `artifacts/local-packages/5.2.0-desktop-workflows/`:
+
+| Asset | Bytes | SHA256 |
+| --- | ---: | --- |
+| `Boundless-5.2.0-windows-x64.msi` | 19,664,896 | `bd16ee5e37e292c93a69832fd86312f0534c2748469d9244137803cadd344510` |
+| `Boundless-5.2.0-windows-x64-install.ps1` | 462,136 | `60115b1ba670b5a2ac2f26306568184f338e40c6bb32df904ccc55a55b6864fe` |
+| `Boundless-5.2.0-windows-x64.zip` | 19,466,750 | `ce23d9dbc120ff047baf8b01d1d106359bb56fc1580b038fde131ae4266cd586` |
+
+Release consistency, MSI ProductVersion and ZIP entry/content hashes passed.
+Read-only final MSI table verification confirmed cleanup action type 3090,
+the uninstall-only condition that excludes upgrades, and ordering after
+StopServices and before RemoveFiles. `provenance.json`, `SHA256SUMS.txt` and
+`msi-metadata-validation.json` retain the package evidence. Extract the full ZIP
+on both PCs and run its `Install.cmd` normally when performing qualification;
+both PCs require the matching protocol 4.6 build. This package has not been
+installed or published, and the physical acceptance rows above remain open.
+
+Final logs are under `artifacts/desktop-workflows/`: `final-4ad7d53-quick.log`,
+`final-4ad7d53-extended.log`, `final-4ad7d53-release-build.log`, and
+`final-5.2.0-package.log`. The [mouse smoothness investigation](mouse-smoothness-2026-09-06.md)
+records the isolated benchmark and delivery-timing hypothesis; it did not change
+mouse scheduling, smoothing or pointer settings.

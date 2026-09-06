@@ -72,7 +72,7 @@ R1-6 had additional native-boundary cases below.
 The second-round Rust corrections passed 869 workspace tests (8 intentional
 opt-in skips), workspace all-target Clippy with warnings denied, and formatting.
 The subsequent stale shell-observation guard passed all 13 shell-file tests and
-the same Clippy/format checks. Final integrated validation will include it.
+the same Clippy/format checks. The final integrated gate includes it.
 
 ## Packaging blocker discovered during validation
 
@@ -81,8 +81,16 @@ passed. Windows PowerShell's helper SelfTest was blocked at the child monitor
 launch with Access denied. Defender Operational events 1116/1117 at 14:16 and
 14:17 local identify `Trojan:Win32/Commando.A!ml` for that compressed encoded
 PowerShell monitor command. This is a real packaging gate failure; Defender
-was not disabled or excluded. A transparent helper-launch correction is being
-prepared and must pass the same checks before the package is ready.
+was not disabled or excluded. The correction in `f400bfb`, integrated as
+`4ad7d53`, replaces both compressed executable-source launchers with readable
+worker scripts. The elevated bootstrap copies into an admin-only stage and
+verifies a hash anchored before source publication; process identity and live
+guardian lifetime are preserved. Full packaging smoke passed in PowerShell
+7.6.5 and Windows PowerShell 5.1.26100.9278. Defender remained enabled with zero
+new detections and zero worker-directory leftovers during final validation.
+A separate fresh privilege/lifetime reviewer found no P0–P2 defects and
+verified failure exit 1 and reboot-required exit 3010 in both hosts. Actual UAC
+and MSI installation remain untested; forced termination may leave inert scripts.
 
 ## Round 3
 
@@ -101,3 +109,8 @@ tests. The final Rust patch passed 871 workspace tests with 8 intentional opt-in
 skips, workspace all-target Clippy with warnings denied, and formatting in the
 exclusive root target. All 14 findings across three rounds are fixed; there was
 no fourth Rust review, so this record does not claim clean-review convergence.
+The clean isolated checkout at `4ad7d53` reproduced the 871/8 result through
+the quick gate, then passed extended two-node smoke with native desktop IO
+disabled. The private 5.2.0 release build, MSI/bundle contract checks and final
+MSI consent-cleanup metadata verification also passed; see the main
+[verification record](desktop-workflows-2026-09-06.md) for exact provenance.
