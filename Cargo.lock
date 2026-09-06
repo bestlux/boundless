@@ -3392,6 +3392,7 @@ dependencies = [
  "chrono",
  "core-clipboard",
  "core-input",
+ "core-protocol",
  "serde",
  "thiserror 2.0.18",
  "tokio",
@@ -3540,10 +3541,14 @@ dependencies = [
  "core-clipboard",
  "core-input",
  "ipc-api",
+ "serde",
+ "serde_json",
  "tokio",
  "tonic",
  "tracing",
  "uuid",
+ "windows",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 

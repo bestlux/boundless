@@ -64,6 +64,20 @@ pub fn shared_control_plane_app(state: AppState) -> SharedControlPlaneApp {
 
 #[async_trait]
 impl ControlPlaneApp for DaemonControlPlaneApp {
+    async fn exchange_shell_file_broker(
+        &self,
+        verified_client: Option<app_services::commands::VerifiedControlClient>,
+        broker_token: String,
+        exchange: app_services::shell_files::ShellFileExchange,
+    ) -> Result<app_services::shell_files::ShellFileExchangeReply> {
+        self.state
+            .exchange_shell_file_broker(
+                broker_client_identity(verified_client),
+                &broker_token,
+                exchange,
+            )
+            .await
+    }
     async fn paired_test_consent(
         &self,
         peer_id: String,

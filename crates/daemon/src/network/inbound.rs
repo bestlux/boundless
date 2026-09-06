@@ -590,11 +590,13 @@ pub(super) async fn handle_file_end(
             state
                 .mark_file_transfer_completed(&transfer_id, Some(path.clone()))
                 .await;
+            state
+                .complete_shell_file_receipt(&transfer.peer_id, &transfer_id, &path)
+                .await;
             info!(
                 peer_id = %transfer.peer_id,
                 transfer_id = %transfer_id,
                 file_name = %transfer.file_name,
-                path = %path.display(),
                 "stored inbound file payload"
             );
             state.record_transport_event(TransportEventRecord {
@@ -698,7 +700,7 @@ async fn validate_transfer_authority(state: &AppState, transfer: &InboundTransfe
     transfer.user_io.validate().await
 }
 
-async fn send_file_transfer_rejected<W>(
+pub(super) async fn send_file_transfer_rejected<W>(
     writer: &mut W,
     frame_buffer: &mut Vec<u8>,
     transfer_id: &str,

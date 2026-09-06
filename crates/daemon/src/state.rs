@@ -82,6 +82,7 @@ mod pairing_state;
 mod peer_ops;
 mod routing_helpers;
 mod session_display;
+mod shell_file_ops;
 mod transfer_center_ops;
 mod transport_ops;
 pub(crate) use transport_ops::TransportSessionRegistrationGuard;
@@ -152,6 +153,7 @@ pub struct PendingInjectInputFrame {
 }
 
 struct OutboundFileTransfer {
+    shell_delivery: Option<app_services::shell_files::ShellFileDelivery>,
     peer_id: String,
     file_name: String,
     source_path: PathBuf,
@@ -337,6 +339,7 @@ pub struct AppState {
     outbound_file_transfers: Arc<RwLock<HashMap<String, OutboundFileTransfer>>>,
     outbound_file_handle_slots: Arc<tokio::sync::Semaphore>,
     file_transfer_records: Arc<RwLock<VecDeque<FileTransferRecord>>>,
+    shell_files: Arc<Mutex<shell_file_ops::ShellFileState>>,
     security_paths: Arc<SecurityPaths>,
     identity: Arc<DeviceIdentity>,
     device_fingerprint: Arc<String>,

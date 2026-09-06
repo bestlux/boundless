@@ -1639,6 +1639,7 @@ async fn run_input_broker_session(
 
     let mut input_client = client.clone();
     let display_session = crate::session_display::SessionDisplayTask::start(client.clone(), broker_token.clone());
+    let shell_file_task = tokio::spawn(shell_file_broker_loop(client.clone(), broker_token.clone()));
     let clipboard_task = tokio::spawn(clipboard_broker_supervisor_loop(
         client.clone(),
         broker_token.clone(),
@@ -1670,6 +1671,8 @@ async fn run_input_broker_session(
     clipboard_task.abort();
     let _ = clipboard_task.await;
     drop(display_session);
+    shell_file_task.abort();
+    let _ = shell_file_task.await;
 
     // Preserve the intended held state before fail-open cleanup. A later
     // same-epoch session restores it only after the daemon reauthorizes the
@@ -1807,7 +1810,12 @@ async fn run_paused_broker_session(
             apply_injected_input_events,
             |ready| { pause_ready_tx.send_replace(ready); },
         ),
-        clipboard_broker_supervisor_loop(client.clone(), token),
+        async {
+            tokio::join!(
+                clipboard_broker_supervisor_loop(client.clone(), token.clone()),
+                shell_file_broker_loop(client.clone(), token),
+            );
+        },
         pause_rx,
         shutdown_rx,
     ).await;
@@ -1921,11 +1929,15 @@ async fn input_broker_exchange_loop(
         safety_unlock.observe(pump.drain_control_actions());
         let observed_events = pump.poll_events();
         let observed_event_count = observed_events.len();
-        let capture_batch = capture_forwarding.prepare_batch(
+        let mut capture_batch = capture_forwarding.prepare_batch(
             observed_events,
             pump.lock_active(),
             safety_unlock.should_forward_captured_events(),
         );
+        if shell_drag_handoff_waiting() {
+            capture_batch.captured_events.clear();
+            capture_batch.handoff_probe = None;
+        }
         let captured = capture_batch.captured_events;
         let handoff_probe = capture_batch.handoff_probe;
         let cursor = pump

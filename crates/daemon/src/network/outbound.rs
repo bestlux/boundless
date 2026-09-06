@@ -466,6 +466,33 @@ where
         return Ok(SendPayloadOutcome::Dropped);
     }
     match payload {
+        OutboundPayload::ShellFileReceiptResult {
+            transfer_id,
+            result,
+        } => {
+            send_message(
+                writer_ctx.writer,
+                &WireMessage::ShellFileReceiptResult {
+                    transfer_id: transfer_id.clone(),
+                    result: *result,
+                },
+                writer_ctx.frame_buffer,
+            )
+            .await?;
+            Ok(SendPayloadOutcome::Sent)
+        }
+        OutboundPayload::ShellDragControl { transfer_id, phase } => {
+            send_message(
+                writer_ctx.writer,
+                &WireMessage::ShellDragControl {
+                    transfer_id: transfer_id.clone(),
+                    phase: *phase,
+                },
+                writer_ctx.frame_buffer,
+            )
+            .await?;
+            Ok(SendPayloadOutcome::Sent)
+        }
         OutboundPayload::ClipboardText { text } => {
             let message = WireMessage::ClipboardText {
                 machine_id: local_machine_id.to_string(),
@@ -636,17 +663,25 @@ where
                 *total_bytes,
                 state.file_transfer_max_bytes().await,
             )?;
-            send_message(
-                writer_ctx.writer,
-                &WireMessage::FileStart {
+            let message = match state
+                .outbound_shell_file_delivery(peer_id, transfer_id)
+                .await
+            {
+                Some(delivery) => WireMessage::ShellFileStart {
+                    machine_id: local_machine_id.to_string(),
+                    transfer_id: transfer_id.clone(),
+                    file_name: file_name.clone(),
+                    total_bytes: *total_bytes,
+                    drag: delivery == app_services::shell_files::ShellFileDelivery::Drag,
+                },
+                None => WireMessage::FileStart {
                     machine_id: local_machine_id.to_string(),
                     transfer_id: transfer_id.clone(),
                     file_name: file_name.clone(),
                     total_bytes: *total_bytes,
                 },
-                writer_ctx.frame_buffer,
-            )
-            .await?;
+            };
+            send_message(writer_ctx.writer, &message, writer_ctx.frame_buffer).await?;
             register_outbound_transfer_flow(writer_ctx.outbound_transfer_flow, transfer_id.clone());
             state.mark_file_transfer_active(transfer_id).await;
             state.record_transport_event(TransportEventRecord {

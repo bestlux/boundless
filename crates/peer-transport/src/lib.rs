@@ -97,6 +97,14 @@ const MAX_DIAGNOSTIC_EVENT_SUMMARIES: usize = 128;
 
 #[derive(Debug, Clone)]
 pub enum OutboundPayload {
+    ShellFileReceiptResult {
+        transfer_id: String,
+        result: core_protocol::ShellFileReceiptResult,
+    },
+    ShellDragControl {
+        transfer_id: String,
+        phase: core_protocol::ShellDragPhase,
+    },
     ClipboardText {
         text: String,
     },

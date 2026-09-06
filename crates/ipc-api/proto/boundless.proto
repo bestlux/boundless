@@ -701,6 +701,7 @@ service DaemonService {
 }
 
 service ControlPlaneService {
+  rpc ExchangeShellFileBroker(ShellFileBrokerRequest) returns (ShellFileBrokerReply);
   rpc PairedTestConsent(PairedTestConsentRequest) returns (PairedTestJsonReply);
   rpc GetPairedTestConsent(Empty) returns (PairedTestJsonReply);
   rpc RunPairedTest(PairedTestRunRequest) returns (PairedTestJsonReply);
@@ -755,6 +756,15 @@ service ControlPlaneService {
   rpc ExchangeInputBroker(InputBrokerExchangeRequest) returns (InputBrokerExchangeReply);
   rpc ExchangeClipboardBroker(ClipboardBrokerExchangeRequest) returns (ClipboardBrokerExchangeReply);
   rpc DetachInputBroker(InputBrokerDetachRequest) returns (OperationReply);
+}
+
+// Path-bearing requests are admitted only for the authenticated attached user broker.
+message ShellFileBrokerRequest {
+  string broker_token = 1;
+  string exchange_json = 2;
+}
+message ShellFileBrokerReply {
+  string exchange_json = 1;
 }
 
 // Stable schema-versioned JSON DTOs live in app-services::paired_testing.

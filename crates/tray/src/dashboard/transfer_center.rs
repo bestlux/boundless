@@ -133,6 +133,13 @@ impl DashboardApp {
             ui.add_space(8.0);
 
             self.render_file_send(ui);
+            ui.add_space(8.0);
+            ui.label("Explorer: copy one local file, move to the other PC, wait until Files says it is ready to paste, then paste. Incoming files must be allowed in Sharing.");
+            ui.label("Drag one local file from Explorer to a configured screen edge. Keep holding while the file prepares; once the cursor crosses, drag to the other desktop or app and release to copy. Releasing before the handoff cancels the drag.");
+            let shell_status = shell_file_status().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            if !shell_status.is_empty() {
+                ui.label(egui::RichText::new(shell_status).strong());
+            }
             ui.add_space(16.0);
 
             if self.snapshot.file_transfers.is_empty() {

@@ -691,6 +691,73 @@ impl SessionRuntime {
                 )
                 .await?;
             }
+            WireMessage::ShellFileStart {
+                machine_id,
+                transfer_id,
+                file_name,
+                total_bytes,
+                drag,
+            } => {
+                if machine_id == session.peer_id {
+                    if state
+                        .admit_shell_file_receipt(&session.peer_id, &transfer_id, drag)
+                        .await
+                        .is_ok()
+                    {
+                        handle_file_start(
+                            state,
+                            &session.peer_id,
+                            session.remote_peer_id(),
+                            machine_id,
+                            transfer_id,
+                            file_name,
+                            total_bytes,
+                            &mut self.inbound_transfers,
+                            writer,
+                            &mut self.write_frame_buffer,
+                        )
+                        .await?;
+                    } else {
+                        super::inbound::send_file_transfer_rejected(
+                            writer,
+                            &mut self.write_frame_buffer,
+                            &transfer_id,
+                            "shell_receive_unavailable",
+                        )
+                        .await?;
+                        state
+                            .record_incoming_file_transfer_failed(
+                                transfer_id,
+                                session.peer_id.clone(),
+                                file_name,
+                                total_bytes,
+                                "shell_receive_unavailable".into(),
+                            )
+                            .await;
+                    }
+                }
+            }
+            WireMessage::ShellDragControl { transfer_id, phase } => {
+                if phase == core_protocol::ShellDragPhase::Cancel
+                    && let Some(transfer) = self.inbound_transfers.remove(&transfer_id)
+                {
+                    discard_inbound_transfer(transfer).await;
+                    state
+                        .mark_file_transfer_cancelled(&transfer_id, "shell_drag_cancelled")
+                        .await;
+                }
+                state
+                    .receive_shell_drag_control(&session.peer_id, &transfer_id, phase)
+                    .await;
+            }
+            WireMessage::ShellFileReceiptResult {
+                transfer_id,
+                result,
+            } => {
+                state
+                    .receive_shell_file_receipt_result(&session.peer_id, &transfer_id, result)
+                    .await;
+            }
             WireMessage::FileChunk { transfer_id, data } => {
                 handle_file_chunk(
                     state,

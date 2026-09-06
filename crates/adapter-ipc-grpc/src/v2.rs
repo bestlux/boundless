@@ -64,6 +64,30 @@ impl ControlPlaneApi {
 impl ControlPlaneService for ControlPlaneApi {
     type WatchUiStream = ReceiverStream<Result<UiSnapshotReply, Status>>;
 
+    async fn exchange_shell_file_broker(
+        &self,
+        request: Request<ipc_api::boundless::v1::ShellFileBrokerRequest>,
+    ) -> Result<Response<ipc_api::boundless::v1::ShellFileBrokerReply>, Status> {
+        let verified_client = verified_control_client(&request);
+        let request = request.into_inner();
+        if request.exchange_json.len() > 128 * 1024 {
+            return Err(Status::invalid_argument("shell file request too large"));
+        }
+        let exchange = serde_json::from_str(&request.exchange_json)
+            .map_err(|_| Status::invalid_argument("invalid shell file request"))?;
+        let reply = self
+            .app
+            .exchange_shell_file_broker(verified_client, request.broker_token, exchange)
+            .await
+            .map_err(|_| Status::failed_precondition("shell file broker unavailable"))?;
+        Ok(Response::new(
+            ipc_api::boundless::v1::ShellFileBrokerReply {
+                exchange_json: serde_json::to_string(&reply)
+                    .map_err(|_| Status::internal("shell file response unavailable"))?,
+            },
+        ))
+    }
+
     async fn paired_test_consent(
         &self,
         request: Request<ipc_api::boundless::v1::PairedTestConsentRequest>,

@@ -1,0 +1,472 @@
+use super::*;
+const SID: &str = "S-1-5-21-1000-2000-3000-1001";
+
+fn client() -> Option<InputBrokerClientIdentity> {
+    Some(InputBrokerClientIdentity {
+        process_id: Some(100),
+        process_creation_time: Some(1),
+        user_sid: Some(SID.into()),
+        session_id: Some(2),
+    })
+}
+
+async fn fixture() -> (AppState, PathBuf, String, String) {
+    let root = std::env::temp_dir().join(format!("boundless-shell-file-{}", uuid::Uuid::new_v4()));
+    let state =
+        AppState::load_or_create_with_paths(root.join("config.json"), root.join("security"))
+            .expect("fixture");
+    let (code, _) = state.create_pairing_code(120).await;
+    let peer = state
+        .join_peer(code, "127.0.0.1:15100".into(), Some("fixture".into()))
+        .await
+        .expect("peer");
+    state
+        .set_peer_connected(&peer, true)
+        .await
+        .expect("connected");
+    crate::input::apply_startup_mode(
+        &state,
+        crate::input::InputRuntimeMode::ServiceSessionUnsupported,
+    )
+    .await;
+    state.set_input_broker_allowed_user_sid(SID);
+    let attach = state
+        .attach_input_broker(client(), "fixture".into(), true)
+        .await;
+    assert!(attach.accepted);
+    let token = attach.broker_token;
+    let reply = state
+        .exchange_shell_file_broker(
+            client(),
+            &token,
+            ShellFileExchange {
+                native_available: true,
+                clipboard_sequence: 7,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("exchange");
+    assert!(reply.accepted);
+    (state, root, peer, token)
+}
+
+#[tokio::test]
+async fn receipt_requires_consent_and_preserves_admission_sequence_and_peer() {
+    let (state, root, peer, token) = fixture().await;
+    let id = uuid::Uuid::new_v4().to_string();
+    assert!(
+        state
+            .admit_shell_file_receipt(&peer, &id, false)
+            .await
+            .is_err()
+    );
+    state
+        .config
+        .write()
+        .await
+        .file_transfer
+        .auto_accept_trusted_peers = true;
+    state
+        .admit_shell_file_receipt(&peer, &id, false)
+        .await
+        .expect("consent admits receipt");
+    state
+        .complete_shell_file_receipt("another-peer", &id, &root.join("other"))
+        .await;
+    assert!(state.shell_files.lock().await.receipts[&id].path.is_none());
+    state
+        .complete_shell_file_receipt(&peer, &id, &root.join("received.txt"))
+        .await;
+    let reply = state
+        .exchange_shell_file_broker(
+            client(),
+            &token,
+            ShellFileExchange {
+                clipboard_sequence: 8,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("reply");
+    let receipt = reply.receipt.expect("completed receipt");
+    assert_eq!(
+        receipt.expected_clipboard_sequence, 7,
+        "newer user's copy must not become transfer's expected generation"
+    );
+    assert_eq!(receipt.path, root.join("received.txt").to_string_lossy());
+    let mut wrong = client().expect("identity");
+    wrong.process_creation_time = Some(2);
+    let denied = state
+        .exchange_shell_file_broker(Some(wrong), &token, ShellFileExchange::default())
+        .await
+        .expect("denied reply");
+    assert!(!denied.accepted);
+    assert!(denied.receipt.is_none());
+    state
+        .set_feature("transfer_file".into(), false)
+        .await
+        .expect("disable");
+    let disabled = state
+        .exchange_shell_file_broker(client(), &token, ShellFileExchange::default())
+        .await
+        .expect("reply");
+    assert!(disabled.receipt.is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn shell_drag_phase_is_peer_bound_and_requires_prepare_start_before_drop() {
+    let (state, root, peer, _) = fixture().await;
+    state
+        .config
+        .write()
+        .await
+        .file_transfer
+        .auto_accept_trusted_peers = true;
+    let id = uuid::Uuid::new_v4().to_string();
+    state
+        .admit_shell_file_receipt(&peer, &id, true)
+        .await
+        .expect("admit drag");
+    assert!(
+        state
+            .admit_shell_file_receipt(&peer, &uuid::Uuid::new_v4().to_string(), true)
+            .await
+            .is_err()
+    );
+    state
+        .receive_shell_drag_control(&peer, &id, ShellDragPhase::Drop)
+        .await;
+    assert_eq!(
+        state.shell_files.lock().await.receipts[&id].drag_stage,
+        IncomingDragStage::Receiving
+    );
+    state
+        .shell_files
+        .lock()
+        .await
+        .receipts
+        .get_mut(&id)
+        .expect("receipt")
+        .drag_stage = IncomingDragStage::Prepared;
+    state
+        .receive_shell_drag_control("wrong-peer", &id, ShellDragPhase::Start)
+        .await;
+    assert_eq!(
+        state.shell_files.lock().await.receipts[&id].drag_stage,
+        IncomingDragStage::Prepared
+    );
+    state
+        .receive_shell_drag_control(&peer, &id, ShellDragPhase::Start)
+        .await;
+    state
+        .process_shell_drag_events(vec![ShellDragEvent::RemoteStarted { id: id.clone() }])
+        .await;
+    state
+        .receive_shell_drag_control(&peer, &id, ShellDragPhase::Drop)
+        .await;
+    assert_eq!(
+        state.shell_files.lock().await.receipts[&id].drag_stage,
+        IncomingDragStage::DropRequested
+    );
+    state
+        .receive_shell_drag_control(&peer, &id, ShellDragPhase::Cancel)
+        .await;
+    assert!(!state.shell_files.lock().await.receipts.contains_key(&id));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn releasing_source_during_transfer_cancels_without_input_handoff() {
+    let (state, root, peer, _) = fixture().await;
+    let id = uuid::Uuid::new_v4().to_string();
+    state.shell_files.lock().await.source_drag = Some(OutgoingShellDrag {
+        id: id.clone(),
+        peer_id: peer,
+        edge: "right".into(),
+        stage: OutgoingDragStage::Preparing,
+        created_at: Instant::now(),
+        last_alive_sent: Instant::now(),
+    });
+    state
+        .process_shell_drag_events(vec![ShellDragEvent::SourceReleased { id }])
+        .await;
+    assert!(state.shell_files.lock().await.source_drag.is_none());
+    assert!(state.input_capture_target().await.is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn receiver_drag_expires_without_source_liveness_and_cannot_restart_after_broker_reattach() {
+    let (state, root, peer, token) = fixture().await;
+    state
+        .config
+        .write()
+        .await
+        .file_transfer
+        .auto_accept_trusted_peers = true;
+    let id = uuid::Uuid::new_v4().to_string();
+    state
+        .admit_shell_file_receipt(&peer, &id, true)
+        .await
+        .expect("receipt");
+    state
+        .complete_shell_file_receipt(&peer, &id, &root.join("received.txt"))
+        .await;
+    state
+        .shell_files
+        .lock()
+        .await
+        .receipts
+        .get_mut(&id)
+        .expect("receipt")
+        .last_source_alive = Instant::now() - Duration::from_secs(3);
+    let (_, commands, lease) = state.shell_drag_projection(true).await;
+    assert!(lease.is_none());
+    assert!(commands.iter().any(
+        |command| matches!(command, ShellDragCommand::Cancel { id: cancelled } if cancelled == &id)
+    ));
+    state.shell_files.lock().await.broker_token = "old-attachment".into();
+    let reply = state
+        .exchange_shell_file_broker(client(), &token, ShellFileExchange::default())
+        .await
+        .expect("new attachment");
+    assert!(reply.receipt.is_none());
+    assert!(reply.remote_drag_lease.is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn shell_source_uses_retained_user_handle_and_existing_transfer_policy() {
+    let root =
+        std::env::temp_dir().join(format!("boundless-shell-source-{}", uuid::Uuid::new_v4()));
+    let state =
+        AppState::load_or_create_with_paths(root.join("config.json"), root.join("security"))
+            .expect("state");
+    let (code, _) = state.create_pairing_code(120).await;
+    let peer = state
+        .join_peer(code, "127.0.0.1:15100".into(), None)
+        .await
+        .expect("peer");
+    let path = root.join("source.txt");
+    std::fs::write(&path, b"fixture file").expect("fixture file");
+    let id = state
+        .queue_file_from_path_with_delivery(
+            &peer,
+            &path,
+            None,
+            Some(ShellFileDelivery::Clipboard),
+            None,
+        )
+        .await
+        .expect("source queued");
+    assert_eq!(
+        state.outbound_shell_file_delivery(&peer, &id).await,
+        Some(ShellFileDelivery::Clipboard)
+    );
+    assert!(
+        state
+            .outbound_shell_file_delivery("wrong-peer", &id)
+            .await
+            .is_none()
+    );
+    state
+        .set_feature("transfer_file".into(), false)
+        .await
+        .expect("disable");
+    assert!(
+        state
+            .outbound_shell_file_delivery(&peer, &id)
+            .await
+            .is_none()
+    );
+    assert!(
+        state
+            .queue_file_from_path_with_delivery(
+                &peer,
+                &path,
+                None,
+                Some(ShellFileDelivery::Clipboard),
+                None
+            )
+            .await
+            .is_err()
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn newer_remote_receipt_can_follow_own_publication_but_not_a_users_new_copy() {
+    let (state, root, peer, token) = fixture().await;
+    state
+        .config
+        .write()
+        .await
+        .file_transfer
+        .auto_accept_trusted_peers = true;
+    let first = uuid::Uuid::new_v4().to_string();
+    let second = uuid::Uuid::new_v4().to_string();
+    state
+        .admit_shell_file_receipt(&peer, &first, false)
+        .await
+        .expect("first");
+    state
+        .admit_shell_file_receipt(&peer, &second, false)
+        .await
+        .expect("second");
+    state
+        .complete_shell_file_receipt(&peer, &first, &root.join("first.txt"))
+        .await;
+    state
+        .exchange_shell_file_broker(
+            client(),
+            &token,
+            ShellFileExchange {
+                clipboard_sequence: 8,
+                receipt_report: Some(app_services::shell_files::ShellFileReceiptReport {
+                    transfer_id: first,
+                    applied: true,
+                    applied_sequence: Some(8),
+                    reason: String::new(),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("own publication acknowledged");
+    assert_eq!(
+        state.shell_files.lock().await.receipts[&second].expected_sequence,
+        8
+    );
+    let third = uuid::Uuid::new_v4().to_string();
+    state
+        .admit_shell_file_receipt(&peer, &third, false)
+        .await
+        .expect("third");
+    state
+        .complete_shell_file_receipt(&peer, &second, &root.join("second.txt"))
+        .await;
+    state
+        .exchange_shell_file_broker(
+            client(),
+            &token,
+            ShellFileExchange {
+                clipboard_sequence: 10, // local user copied after our write at 9
+                receipt_report: Some(app_services::shell_files::ShellFileReceiptReport {
+                    transfer_id: second,
+                    applied: true,
+                    applied_sequence: Some(9),
+                    reason: String::new(),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("new user copy observed");
+    assert_eq!(
+        state.shell_files.lock().await.receipts[&third].expected_sequence,
+        8
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn clipboard_ready_ack_is_bound_to_peer_transfer_and_latest_attempt() {
+    let (state, root, peer, token) = fixture().await;
+    state
+        .config
+        .write()
+        .await
+        .file_transfer
+        .auto_accept_trusted_peers = true;
+    let first = uuid::Uuid::new_v4().to_string();
+    let latest = uuid::Uuid::new_v4().to_string();
+    state.register_outgoing_shell_receipt(&peer, &first).await;
+    state.register_outgoing_shell_receipt(&peer, &latest).await;
+    state
+        .receive_shell_file_receipt_result("wrong-peer", &latest, ShellFileReceiptResult::Ready)
+        .await;
+    assert!(
+        state
+            .shell_files
+            .lock()
+            .await
+            .outgoing_receipts
+            .contains_key(&latest)
+    );
+    state
+        .receive_shell_file_receipt_result(&peer, &first, ShellFileReceiptResult::Ready)
+        .await;
+    assert!(state.shell_files.lock().await.status.starts_with("Sending"));
+    state
+        .receive_shell_file_receipt_result(
+            &peer,
+            &latest,
+            ShellFileReceiptResult::NewerClipboardPreserved,
+        )
+        .await;
+    assert!(
+        state
+            .shell_files
+            .lock()
+            .await
+            .status
+            .contains("newer clipboard was preserved")
+    );
+
+    let incoming = uuid::Uuid::new_v4().to_string();
+    state
+        .admit_shell_file_receipt(&peer, &incoming, false)
+        .await
+        .expect("receipt");
+    state
+        .complete_shell_file_receipt(&peer, &incoming, &root.join("received.txt"))
+        .await;
+    state
+        .exchange_shell_file_broker(
+            client(),
+            &token,
+            ShellFileExchange {
+                clipboard_sequence: 8,
+                receipt_report: Some(app_services::shell_files::ShellFileReceiptReport {
+                    transfer_id: incoming.clone(),
+                    applied: true,
+                    applied_sequence: Some(8),
+                    reason: String::new(),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("publication");
+    assert!(state.drain_outgoing_input(&peer, usize::MAX).await.iter().any(|payload| matches!(payload,
+        OutboundPayload::ShellFileReceiptResult { transfer_id, result: ShellFileReceiptResult::Ready } if transfer_id == &incoming)));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn cancel_before_file_start_is_peer_bound_and_prevents_delayed_restart() {
+    let (state, root, peer, _) = fixture().await;
+    state
+        .config
+        .write()
+        .await
+        .file_transfer
+        .auto_accept_trusted_peers = true;
+    let id = uuid::Uuid::new_v4().to_string();
+    state
+        .receive_shell_drag_control(&peer, &id, ShellDragPhase::Cancel)
+        .await;
+    assert!(
+        state
+            .admit_shell_file_receipt(&peer, &id, true)
+            .await
+            .is_err()
+    );
+    state
+        .admit_shell_file_receipt("another-peer", &id, true)
+        .await
+        .expect("another peer does not share cancellation scope");
+    let _ = std::fs::remove_dir_all(root);
+}

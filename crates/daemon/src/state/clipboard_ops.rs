@@ -878,6 +878,24 @@ impl AppState {
         file_path: &Path,
         previous_transfer_id: Option<String>,
     ) -> Result<String> {
+        self.queue_file_from_path_with_delivery(
+            peer_id,
+            file_path,
+            previous_transfer_id,
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn queue_file_from_path_with_delivery(
+        &self,
+        peer_id: &str,
+        file_path: &Path,
+        previous_transfer_id: Option<String>,
+        shell_delivery: Option<app_services::shell_files::ShellFileDelivery>,
+        requested_transfer_id: Option<String>,
+    ) -> Result<String> {
         self.ensure_file_transfer_enabled().await?;
         let Some(_peer) = self.get_peer(peer_id).await else {
             anyhow::bail!("unknown peer {peer_id}");
@@ -893,7 +911,7 @@ impl AppState {
             .map(|name| name.to_string_lossy().to_string())
             .ok_or_else(|| anyhow::anyhow!("invalid file path"))?;
 
-        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let transfer_id = requested_transfer_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let source_path = file_path.to_path_buf();
         let outgoing_projection = |total_bytes| OutgoingFileTransferProjection {
             transfer_id: transfer_id.clone(),
@@ -917,6 +935,10 @@ impl AppState {
                     }
                 })?;
                 let metadata = file.metadata()?;
+                #[cfg(windows)]
+                if shell_delivery.is_some() {
+                    platform_windows::shell_clipboard::validate_local_file_handle(&file)?;
+                }
                 Ok((file, metadata))
             })
             .await
@@ -959,6 +981,7 @@ impl AppState {
         self.outbound_file_transfers.write().await.insert(
             transfer_id.clone(),
             OutboundFileTransfer {
+                shell_delivery,
                 peer_id: peer_id.to_string(),
                 file_name: file_name.clone(),
                 source_path,
@@ -972,6 +995,12 @@ impl AppState {
                 user_io,
             },
         );
+        if shell_delivery == Some(app_services::shell_files::ShellFileDelivery::Clipboard) {
+            // Register before FileStart can leave the queue, so a fast receiver's
+            // publication acknowledgement cannot race sender-side registration.
+            self.register_outgoing_shell_receipt(peer_id, &transfer_id)
+                .await;
+        }
         {
             let mut queue_map = self.transport.outgoing_bulk_payloads.write().await;
             let queue = queue_map.entry(peer_id.to_string()).or_default();

@@ -10,6 +10,9 @@ fn main() {
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
+    if platform_windows::shell_drag::run_helper_if_requested()? {
+        return Ok(());
+    }
     windows_app::run()
 }
 
@@ -309,6 +312,7 @@ mod windows_app {
     include!("dashboard.rs");
 
     include!("input_broker.rs");
+    include!("shell_file_broker.rs");
 
     include!("service_recovery.rs");
 
