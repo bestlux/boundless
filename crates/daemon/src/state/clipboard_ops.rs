@@ -271,6 +271,7 @@ impl AppState {
         sync.suppress_echo_hash = None;
         sync.pending_remote.clear();
         sync.broker_inflight_remote = None;
+        sync.retired_broker_apply = None;
         drop(sync);
         self.prune_stale_outgoing_clipboard_payloads().await;
     }
@@ -283,8 +284,19 @@ impl AppState {
             .as_ref()
             .is_some_and(|item| item.peer_id == peer_id)
         {
-            sync.broker_inflight_remote = None;
+            let item = sync
+                .broker_inflight_remote
+                .take()
+                .expect("matched inflight");
+            sync.retired_broker_apply = Some((item.peer_id, item.hash));
         }
+    }
+
+    pub(super) async fn discard_unreported_retired_clipboard_apply(&self) {
+        // The ordinary broker submits exchanges serially, after its native
+        // writer returns. No report means the retired reply was lost/deferred
+        // before any write started; there is no native mutation to reconcile.
+        self.clipboard.sync.write().await.retired_broker_apply = None;
     }
 
     pub(crate) async fn set_clipboard_status(&self, status: &str, reason: &str) {
@@ -778,6 +790,9 @@ impl AppState {
         &self,
     ) -> Option<PendingRemoteClipboardPayload> {
         let mut sync = self.clipboard.sync.write().await;
+        if sync.retired_broker_apply.is_some() {
+            return None;
+        }
         if sync.broker_inflight_remote.is_none() {
             sync.broker_inflight_remote = sync.pending_remote.pop_front();
         }
@@ -802,6 +817,7 @@ impl AppState {
 
     pub(crate) async fn requeue_broker_clipboard_inflight(&self) {
         let mut sync = self.clipboard.sync.write().await;
+        sync.retired_broker_apply = None;
         let Some(item) = sync.broker_inflight_remote.take() else {
             return;
         };
@@ -824,6 +840,7 @@ impl AppState {
         let mut discarded = sync.pending_remote.len();
         sync.pending_remote.clear();
         discarded += usize::from(sync.broker_inflight_remote.take().is_some());
+        sync.retired_broker_apply = None;
         discarded
     }
 
@@ -833,14 +850,46 @@ impl AppState {
         hash: &str,
         applied: bool,
         _error_message: &str,
+        native_sequences: Option<(u64, u64)>,
     ) -> bool {
         let item = {
             let mut sync = self.clipboard.sync.write().await;
+            if sync
+                .retired_broker_apply
+                .as_ref()
+                .is_some_and(|(peer, retired_hash)| peer == source_peer_id && retired_hash == hash)
+            {
+                if applied {
+                    if let Some((before, after)) = native_sequences {
+                        // Keep the retirement barrier held until pending file
+                        // receipts recognize this exact older native mutation.
+                        // A later user copy still fails the native comparison.
+                        self.advance_shell_receipts_after_prior_clipboard_write(
+                            source_peer_id,
+                            before,
+                            after,
+                        )
+                        .await;
+                    }
+                    sync.suppress_echo_hash = Some(hash.to_string());
+                }
+                sync.retired_broker_apply = None;
+                // Never replay or retry an ordinary value superseded by a file.
+                return true;
+            }
             let matches = sync
                 .broker_inflight_remote
                 .as_ref()
                 .is_some_and(|item| item.peer_id == source_peer_id && item.hash == hash);
             if matches {
+                if applied && let Some((before, after)) = native_sequences {
+                    self.advance_shell_receipts_after_prior_clipboard_write(
+                        source_peer_id,
+                        before,
+                        after,
+                    )
+                    .await;
+                }
                 sync.broker_inflight_remote.take()
             } else {
                 None

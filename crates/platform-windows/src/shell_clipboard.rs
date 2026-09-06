@@ -127,7 +127,7 @@ pub fn validate_local_file_handle(file: &File) -> Result<()> {
 pub fn publish_received_file(
     path: &str,
     expected_sequence: u64,
-    authorize: impl FnOnce() -> Result<()>,
+    authorize: impl Fn() -> Result<()>,
 ) -> Result<u64> {
     if !is_local_dos_path(path) {
         bail!("invalid_received_file");
@@ -144,8 +144,10 @@ pub fn publish_received_file(
     let effect = clipboard_win::register_format("Preferred DropEffect")
         .ok_or_else(|| anyhow::anyhow!("clipboard_format_unavailable"))?
         .get();
-    authorize()?;
-    clipboard_win::raw::set(marker, b"received")
+    crate::clipboard_backend::clear_clipboard_guarded(&authorize, || {
+        clipboard_win::raw::empty().map_err(|_| anyhow::anyhow!("clipboard_write_failed"))
+    })?;
+    clipboard_win::raw::set_without_clear(marker, b"received")
         .map_err(|_| anyhow::anyhow!("clipboard_write_failed"))?;
     clipboard_win::raw::set_file_list_with(&[path], clipboard_win::options::NoClear)
         .map_err(|_| anyhow::anyhow!("clipboard_write_failed"))?;

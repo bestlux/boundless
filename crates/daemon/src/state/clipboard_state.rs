@@ -29,6 +29,9 @@ pub(super) struct ClipboardSyncState {
     pub(super) suppress_echo_hash: Option<String>,
     pub(super) pending_remote: VecDeque<PendingRemoteClipboardPayload>,
     pub(super) broker_inflight_remote: Option<PendingRemoteClipboardPayload>,
+    // At most one ordinary native write can already have left this broker.
+    // Keep only its identity after file supersession, until its receipt arrives.
+    pub(super) retired_broker_apply: Option<(String, String)>,
     pub(super) pending_replay: Option<ClipboardReplayState>,
     pub(super) obsolete_inflight_replay_hashes_by_peer: HashMap<String, HashSet<String>>,
 }

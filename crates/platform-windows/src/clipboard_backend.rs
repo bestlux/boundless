@@ -112,7 +112,8 @@ impl WindowsClipboardBackend {
     }
 
     pub fn write_payload(&mut self, payload: &ClipboardPayload) -> Result<()> {
-        self.write_payload_guarded(payload, || Ok(()))
+        self.write_payload_guarded(payload, None, || Ok(()))
+            .map(|_| ())
     }
 
     /// Check current broker/clipboard authority after decoding, while holding
@@ -120,17 +121,23 @@ impl WindowsClipboardBackend {
     pub fn write_payload_guarded(
         &mut self,
         payload: &ClipboardPayload,
-        authorize: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+        expected_sequence: Option<u64>,
+        authorize: impl Fn() -> Result<()>,
+    ) -> Result<(u64, u64)> {
         core_clipboard::validate_payload(core_clipboard::ClipboardPolicy::default(), payload)?;
         match payload {
             ClipboardPayload::Text(text) => {
                 let owner = ClipboardOwner::new()?;
                 let _clipboard = clipboard_win::Clipboard::new_attempts_for(owner.0, 3)
                     .map_err(|error| anyhow::anyhow!("clipboard is busy: {error}"))?;
-                authorize()?;
-                clipboard_win::raw::set_string(text)
-                    .map_err(|error| anyhow::anyhow!("clipboard text write failed: {error}"))
+                let before = checked_clipboard_sequence(expected_sequence)?;
+                clear_clipboard_guarded(&authorize, || {
+                    clipboard_win::raw::empty()
+                        .map_err(|error| anyhow::anyhow!("clipboard clear failed: {error}"))
+                })?;
+                clipboard_win::raw::set_string_with(text, clipboard_win::options::NoClear)
+                    .map_err(|error| anyhow::anyhow!("clipboard text write failed: {error}"))?;
+                Ok((before, checked_clipboard_sequence(None)?))
             }
             ClipboardPayload::Image(bytes) => {
                 let decoded = images::decode_image(bytes)?;
@@ -145,9 +152,11 @@ impl WindowsClipboardBackend {
                 let owner = ClipboardOwner::new()?;
                 let _clipboard = clipboard_win::Clipboard::new_attempts_for(owner.0, 3)
                     .map_err(|error| anyhow::anyhow!("clipboard is busy: {error}"))?;
-                authorize()?;
-                clipboard_win::raw::empty()
-                    .map_err(|error| anyhow::anyhow!("clipboard clear failed: {error}"))?;
+                let before = checked_clipboard_sequence(expected_sequence)?;
+                clear_clipboard_guarded(&authorize, || {
+                    clipboard_win::raw::empty()
+                        .map_err(|error| anyhow::anyhow!("clipboard clear failed: {error}"))
+                })?;
                 clipboard_win::raw::set_without_clear(png_format, &png)
                     .map_err(|error| anyhow::anyhow!("clipboard PNG write failed: {error}"))?;
                 clipboard_win::raw::set_without_clear(17, &dib)
@@ -168,10 +177,30 @@ impl WindowsClipboardBackend {
                 }
                 clipboard_win::raw::set_without_clear(8, &dib)
                     .map_err(|error| anyhow::anyhow!("clipboard DIB write failed: {error}"))?;
-                Ok(())
+                Ok((before, checked_clipboard_sequence(None)?))
             }
         }
     }
+}
+
+fn checked_clipboard_sequence(expected: Option<u64>) -> Result<u64> {
+    let current =
+        crate::shell_clipboard::sequence_number().context("clipboard observation unavailable")?;
+    if expected.is_some_and(|expected| current != expected) {
+        anyhow::bail!("newer_clipboard_preserved");
+    }
+    Ok(current)
+}
+
+pub(crate) fn clear_clipboard_guarded(
+    authorize: &impl Fn() -> Result<()>,
+    clear: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    authorize()?;
+    clear()?;
+    // EmptyClipboard synchronously notifies the previous owner. A blocked
+    // callback may outlive this job's lease; recheck before publishing data.
+    authorize()
 }
 
 pub(crate) struct ClipboardOwner(pub(crate) HWND);
@@ -243,6 +272,33 @@ fn read_bounded_raw(format: u32, limit: usize, bitmap: bool) -> Result<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_owner_callback_cannot_authorize_publication_after_revocation() {
+        let live = std::cell::Cell::new(true);
+        let cleared = std::cell::Cell::new(false);
+        let published = std::cell::Cell::new(false);
+        let replacement = || -> Result<()> {
+            clear_clipboard_guarded(
+                &|| {
+                    anyhow::ensure!(live.get(), "revoked");
+                    Ok(())
+                },
+                || {
+                    // Model the old owner's synchronous WM_DESTROYCLIPBOARD
+                    // callback returning after the broker revoked its lease.
+                    cleared.set(true);
+                    live.set(false);
+                    Ok(())
+                },
+            )?;
+            published.set(true);
+            Ok(())
+        };
+        assert!(replacement().is_err());
+        assert!(cleared.get());
+        assert!(!published.get());
+    }
 
     #[test]
     fn clipboard_owner_window_can_be_created_without_opening_the_clipboard() {

@@ -220,6 +220,8 @@ pub struct ClipboardBrokerApplyReportCommand {
     pub hash: String,
     pub applied: bool,
     pub message: String,
+    pub replaced_sequence: Option<u64>,
+    pub applied_sequence: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

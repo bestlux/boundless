@@ -4224,6 +4224,7 @@ mod input_broker_tests {
             hash: "hash-a".to_string(),
             applied: true,
             message: String::new(),
+            ..Default::default()
         });
 
         assert_eq!(
@@ -4770,6 +4771,8 @@ async fn clipboard_broker_exchange_once(
                 source_peer_id: reply.remote_source_peer_id,
                 hash: reply.remote_hash,
                 applied: result.is_ok(),
+                replaced_sequence: result.as_ref().ok().map(|(before, _)| *before),
+                applied_sequence: result.as_ref().ok().map(|(_, after)| *after),
                 message: result
                     .err()
                     .map(|error| format!("{error:#}"))
@@ -4877,18 +4880,12 @@ async fn stage_clipboard_payload_if_changed(
     }
 }
 
-async fn write_clipboard_payload(payload: ClipboardBrokerPayload, expected_sequence: Option<u64>) -> Result<()> {
+async fn write_clipboard_payload(payload: ClipboardBrokerPayload, expected_sequence: Option<u64>) -> Result<(u64, u64)> {
     let payload = clipboard_payload_from_proto(payload).context("clipboard broker payload empty")?;
     let expected_sequence = expected_sequence.context("clipboard observation unavailable")?;
     let Some(mut job) = NativeClipboardJob::start(move |authority| {
         let mut backend = WindowsClipboardBackend;
-        backend.write_payload_guarded(&payload, || {
-            authority.check()?;
-            if platform_windows::shell_clipboard::sequence_number() != Some(expected_sequence) {
-                bail!("newer_clipboard_preserved");
-            }
-            Ok(())
-        })
+        backend.write_payload_guarded(&payload, Some(expected_sequence), || authority.check())
     })? else {
         bail!("clipboard_busy");
     };

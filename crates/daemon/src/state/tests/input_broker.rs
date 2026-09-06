@@ -3909,6 +3909,7 @@ async fn clipboard_status_reports_rejection_receipt_failure_and_native_ack_separ
                     hash: remote.hash.clone(),
                     applied,
                     message: String::new(),
+                    ..Default::default()
                 }),
                 core_clipboard::ClipboardReadRejection::None,
             )
@@ -3970,6 +3971,7 @@ async fn clipboard_broker_remote_payload_waits_for_apply_report_before_echo_supp
                 hash: remote.hash.clone(),
                 applied: true,
                 message: String::new(),
+                ..Default::default()
             }),
             core_clipboard::ClipboardReadRejection::None,
         )
@@ -4024,6 +4026,7 @@ async fn remote_apply_echo_does_not_supersede_newer_pending_remote() {
                 hash: remote_a.hash,
                 applied: true,
                 message: String::new(),
+                ..Default::default()
             }),
             core_clipboard::ClipboardReadRejection::None,
         )

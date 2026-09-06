@@ -719,6 +719,8 @@ impl ControlPlaneApp for DaemonControlPlaneApp {
                         hash: report.hash,
                         applied: report.applied,
                         message: report.message,
+                        replaced_sequence: report.replaced_sequence,
+                        applied_sequence: report.applied_sequence,
                     }),
                 command.local_read_status,
             )

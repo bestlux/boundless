@@ -43,6 +43,28 @@ struct PendingShellReceipt {
 include!("shell_drag_ops.rs");
 
 impl AppState {
+    pub(super) async fn advance_shell_receipts_after_prior_clipboard_write(
+        &self,
+        peer_id: &str,
+        before: u64,
+        after: u64,
+    ) {
+        let mut files = self.shell_files.lock().await;
+        if files.clipboard_sequence == Some(before) {
+            files.clipboard_sequence = Some(after);
+            files.attempted_targets.clear();
+            files.latest_outgoing_receipt = None;
+        }
+        for receipt in files.receipts.values_mut() {
+            if receipt.peer_id == peer_id
+                && receipt.delivery == ShellFileDelivery::Clipboard
+                && receipt.expected_sequence == before
+            {
+                receipt.expected_sequence = after;
+            }
+        }
+    }
+
     pub(crate) async fn supersede_shell_clipboard_receipts(&self, peer_id: &str) {
         self.shell_files.lock().await.receipts.retain(|_, receipt| {
             receipt.peer_id != peer_id || receipt.delivery != ShellFileDelivery::Clipboard
@@ -277,8 +299,14 @@ impl AppState {
             };
         }
         files.native_available = exchange.native_available;
-        if files.clipboard_sequence != Some(exchange.clipboard_sequence) {
+        if files.clipboard_sequence.is_none_or(|previous| {
+            let delta = (exchange.clipboard_sequence as u32).wrapping_sub(previous as u32);
+            delta != 0 && delta < (1 << 31)
+        }) {
             files.attempted_targets.clear();
+            // Readiness belongs to the latest copy attempt, including a new
+            // selection that is rejected before it can register a transfer.
+            files.latest_outgoing_receipt = None;
             files.clipboard_sequence = Some(exchange.clipboard_sequence);
         }
         files.receipts.retain(|id, receipt| {
@@ -415,8 +443,12 @@ impl AppState {
         }
         let (edges, drag_commands, remote_drag_lease) = self.shell_drag_projection(enabled).await;
         let accepts_files = self.file_transfer_auto_accept_trusted_peers().await;
+        // Hold the read guard through receipt projection. FileStart retires the
+        // old ordinary apply before admitting its receipt, and apply reporting
+        // advances the expected sequence before removing this barrier.
+        let clipboard = self.clipboard.sync.read().await;
         let files = self.shell_files.lock().await;
-        let receipt = if enabled && accepts_files {
+        let receipt = if enabled && accepts_files && clipboard.retired_broker_apply.is_none() {
             files
                 .receipts
                 .iter()

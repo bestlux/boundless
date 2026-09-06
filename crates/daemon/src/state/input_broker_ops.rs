@@ -26,12 +26,14 @@ pub struct InputBrokerExchangeOutcome {
     pub held_input_authorized: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ClipboardBrokerApplyReport {
     pub source_peer_id: String,
     pub hash: String,
     pub applied: bool,
     pub message: String,
+    pub replaced_sequence: Option<u64>,
+    pub applied_sequence: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -594,6 +596,7 @@ impl AppState {
                     &report.hash,
                     report.applied,
                     &report.message,
+                    report.replaced_sequence.zip(report.applied_sequence),
                 )
                 .await;
             if !matched {
@@ -609,6 +612,8 @@ impl AppState {
                     size_bytes: 0,
                 });
             }
+        } else {
+            self.discard_unreported_retired_clipboard_apply().await;
         }
 
         let mut message = String::new();

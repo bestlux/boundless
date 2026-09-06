@@ -51,4 +51,35 @@ tests; one opt-in memory profile was intentionally skipped. Focused shell
 validation passed 11 daemon, 2 tray and 11 platform tests before the final
 layout/source-open regressions were added. The subsequent full workspace run
 passed 865 tests with 8 intentional opt-in skips, including those regressions.
-The second independent review and isolated extended smoke are pending.
+The isolated quick gate at `e2cc642` reproduced 865 passing tests and 8 opt-in
+skips. Extended two-node smoke passed connectivity, reconnect and text/image/
+file payload transfer with memory clipboard and noop input. Explicit native
+display-lease and private-desktop drag-helper lifecycle tests also passed.
+
+## Round 2
+
+Three fresh reviewers inspected `git diff 69c4fa9 e2cc642` in the clean
+validation checkout. R1-1, R1-2, R1-4, R1-5 and R1-7 were verified. R1-3 and
+R1-6 had additional native-boundary cases below.
+
+| ID | Priority | Finding and evidence at reviewed revision | Disposition |
+| --- | --- | --- | --- |
+| R2-1 | P2 | An older image already dispatched to the native worker can publish after newer file admission; clearing its inflight identity makes its apply report unmatched, and the new file then mistakes that older write for a newer user copy. `clipboard_ops.rs:278-286`. | Fixed: retain one superseded apply identity, report exact before/after native sequences, and hold file publication until that apply is reconciled. Recognized older writes advance file expectations; a later user copy still fails the comparison. Lost/deferred replies release the barrier without advancing it. Four ordering cases pass. |
+| R2-2 | P2 | A rejected newer copy retains the prior transfer's latest-outgoing identity, so its delayed Ready result overwrites the rejection. `shell_file_ops.rs:280-283`. | Fixed: invalidate readiness on every new clipboard sequence, including rejected attempts. Regression passes. |
+| R2-3 | P2 | Native result polling checks the deadline before consuming an already-completed write; a slow RPC produces a false terminal failure after successful publication. `native_clipboard_job.rs:80-83`. | Fixed: consume a completed result before applying the pending-work deadline. Delayed-poll regression passes. |
+| R2-4 | P2 | EmptyClipboard can block in the old owner's synchronous callback; publication continues using authority checked only before that call. File, text and image paths share the gap. `shell_clipboard.rs:147-150`, `clipboard_backend.rs:131-153`. | Fixed: explicit clear and a repeated authority check after it returns, followed by no-clear publication. Callback-revocation regression passes. Clearing already begun cannot be rolled back. |
+
+The second-round Rust corrections passed 869 workspace tests (8 intentional
+opt-in skips), workspace all-target Clippy with warnings denied, and formatting.
+The subsequent stale shell-observation guard passed all 13 shell-file tests and
+the same Clippy/format checks. Final integrated validation will include it.
+
+## Packaging blocker discovered during validation
+
+The installed PowerShell 7 helper SelfTest and release-readiness fixtures
+passed. Windows PowerShell's helper SelfTest was blocked at the child monitor
+launch with Access denied. Defender Operational events 1116/1117 at 14:16 and
+14:17 local identify `Trojan:Win32/Commando.A!ml` for that compressed encoded
+PowerShell monitor command. This is a real packaging gate failure; Defender
+was not disabled or excluded. A transparent helper-launch correction is being
+prepared and must pass the same checks before the package is ready.

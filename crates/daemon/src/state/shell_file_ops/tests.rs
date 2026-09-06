@@ -52,6 +52,187 @@ async fn fixture() -> (AppState, PathBuf, String, String) {
 }
 
 #[tokio::test]
+async fn prior_native_image_write_is_reconciled_before_new_file_publication() {
+    for mode in ["retired", "already_reported", "new_user_copy", "lost_reply"] {
+        let (state, root, peer, token) = fixture().await;
+        state
+            .config
+            .write()
+            .await
+            .file_transfer
+            .auto_accept_trusted_peers = true;
+        let mut bmp = vec![0u8; 58];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&58u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        let png = core_clipboard::images::png_from_native_bmp(&bmp).unwrap();
+        state
+            .enqueue_remote_clipboard_image(&peer, png)
+            .await
+            .unwrap();
+        let remote = state
+            .stage_remote_clipboard_payload_for_broker()
+            .await
+            .unwrap();
+        let report = ClipboardBrokerApplyReport {
+            source_peer_id: peer.clone(),
+            hash: remote.hash.clone(),
+            applied: true,
+            replaced_sequence: Some(7),
+            applied_sequence: Some(8),
+            ..Default::default()
+        };
+        if mode == "already_reported" {
+            assert!(
+                state
+                    .exchange_clipboard_broker(
+                        client(),
+                        &token,
+                        None,
+                        None,
+                        Some(report.clone()),
+                        core_clipboard::ClipboardReadRejection::None,
+                    )
+                    .await
+                    .accepted
+            );
+        }
+        state.supersede_remote_clipboard_with_shell(&peer).await;
+        let id = uuid::Uuid::new_v4().to_string();
+        state
+            .admit_shell_file_receipt(&peer, &id, false)
+            .await
+            .unwrap();
+        state
+            .complete_shell_file_receipt(&peer, &id, &root.join("new-file.txt"))
+            .await;
+        let current = match mode {
+            "new_user_copy" => 9,
+            _ => 7,
+        };
+        let waiting = state
+            .exchange_shell_file_broker(
+                client(),
+                &token,
+                ShellFileExchange {
+                    clipboard_sequence: current,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        if mode == "already_reported" {
+            assert_eq!(
+                state.shell_files.lock().await.clipboard_sequence,
+                Some(8),
+                "a shell observation sampled before native completion cannot roll it back"
+            );
+        }
+        if mode != "already_reported" {
+            assert!(
+                waiting.receipt.is_none(),
+                "wait for the dispatched native operation"
+            );
+            let submitted = (mode != "lost_reply").then_some(report);
+            assert!(
+                state
+                    .exchange_clipboard_broker(
+                        client(),
+                        &token,
+                        None,
+                        None,
+                        submitted,
+                        core_clipboard::ClipboardReadRejection::None,
+                    )
+                    .await
+                    .accepted
+            );
+        }
+        let after = match mode {
+            "new_user_copy" => 9,
+            "lost_reply" => 7,
+            _ => 8,
+        };
+        let ready = state
+            .exchange_shell_file_broker(
+                client(),
+                &token,
+                ShellFileExchange {
+                    clipboard_sequence: after,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .receipt
+            .unwrap();
+        assert_eq!(
+            ready.expected_clipboard_sequence,
+            if mode == "lost_reply" { 7 } else { 8 }
+        );
+        assert_eq!(
+            ready.expected_clipboard_sequence == after,
+            mode != "new_user_copy",
+            "only a later user change must stop the newer file publication"
+        );
+        assert!(
+            state
+                .stage_remote_clipboard_payload_for_broker()
+                .await
+                .is_none()
+        );
+        if mode != "already_reported" {
+            assert!(
+                state.clipboard.sync.read().await.pending_replay.is_none(),
+                "retired image is never replayed"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[tokio::test]
+async fn rejected_copy_attempt_cannot_inherit_older_file_readiness() {
+    let (state, root, peer, token) = fixture().await;
+    let id = uuid::Uuid::new_v4().to_string();
+    state.register_outgoing_shell_receipt(&peer, &id).await;
+    let rejected = state
+        .exchange_shell_file_broker(
+            client(),
+            &token,
+            ShellFileExchange {
+                clipboard_sequence: 8,
+                source_error: Some("single_file_only".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(rejected.status.contains("Multiple files"));
+    state
+        .receive_shell_file_receipt_result(&peer, &id, ShellFileReceiptResult::Ready)
+        .await;
+    let unchanged = state
+        .exchange_shell_file_broker(
+            client(),
+            &token,
+            ShellFileExchange {
+                clipboard_sequence: 8,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(unchanged.status, rejected.status);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn receipt_requires_consent_and_preserves_admission_sequence_and_peer() {
     let (state, root, peer, token) = fixture().await;
     let id = uuid::Uuid::new_v4().to_string();

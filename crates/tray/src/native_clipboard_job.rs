@@ -78,10 +78,12 @@ impl<T: Send + 'static> NativeClipboardJob<T> {
     }
 
     pub(crate) fn poll(&mut self) -> Result<Option<T>> {
-        self.authority.check()?;
         match self.result.try_recv() {
             Ok(value) => Ok(Some(value)),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                self.authority.check()?;
+                Ok(None)
+            }
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                 bail!("clipboard_worker_stopped")
             }
@@ -99,6 +101,26 @@ impl<T> Drop for NativeClipboardJob<T> {
 #[cfg(test)]
 mod native_clipboard_job_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn completed_publication_survives_a_delayed_result_poll() {
+        let slot = Arc::new(AtomicBool::new(false));
+        let mut job = NativeClipboardJob::start_in(slot.clone(), |authority| {
+            authority.check().unwrap();
+            42u64
+        })
+        .unwrap()
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while slot.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        job.authority.deadline = Instant::now() - Duration::from_millis(1);
+        assert_eq!(job.poll().unwrap(), Some(42));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn stalled_native_call_does_not_block_runtime_or_accumulate_on_reconnect() {
