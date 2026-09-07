@@ -55,7 +55,7 @@ Both PCs must run protocol 4.6 and matching tray/daemon components. For each row
 | Display | With both display timeouts exceeded, active use keeps the intended displays on; after configured inactivity or broker exit the request clears and normal timeout returns; record battery policy | B reported staying awake on 5.2.0; timed lifecycle matrix pending |
 | Administrator app control | Enable once through the explicit local setup choice, control a same-user administrator application, restart tray and Windows sign-in, then verify automatic availability and explicit disable | Enabled on both PCs on 5.2.0; restart/sign-in/revocation matrix pending |
 | Explorer copy/paste | Copy one local file, hand off to the selected peer, wait for receipt and paste in Explorer; check content, collision handling and source preservation | Photo receipt reported working after B enabled auto-accept; separate paste/collision checks pending |
-| Cross-PC drag | Drag one file from Explorer across the configured edge, hold through preparation, then release over the receiving Explorer/desktop/application; check a single copied result | 5.2.1 permits held pointer movement on B but misses the open Explorer destination; corrected native target fixture passes locally, matching 5.2.2 physical retest pending |
+| Cross-PC drag | Drag one file from Explorer across the configured edge, hold through preparation, then release over the receiving Explorer/desktop/application; check a single copied result | User confirmed the Explorer drop was working on 2026-09-07 after the 5.2.2 handoff; other targets, reverse direction and collision handling remain unqualified |
 | Drag cancellation | Release before readiness, press Escape, disconnect, pause input or restart the broker; verify no unexpected drop or held button and a usable next handoff | Not yet run |
 | Unsupported selections | Folder, multiple-file selection and network path produce a visible explanation without an unintended transfer | Not yet run |
 | Input conflicts | Running standalone/PowerToys Mouse Without Borders shows the warning; stopping its interactive process clears it | Rendered fixture only |
@@ -85,8 +85,9 @@ the uninstall-only condition that excludes upgrades, and ordering after
 StopServices and before RemoveFiles. `provenance.json`, `SHA256SUMS.txt` and
 `msi-metadata-validation.json` retain the package evidence. Extract the full ZIP
 on both PCs and run its `Install.cmd` normally when performing qualification;
-both PCs require the matching protocol 4.6 build. This package has not been
-installed or published, and the physical acceptance rows above remain open.
+both PCs require the matching protocol 4.6 build. At package creation it had
+not been installed or published; subsequent installed reports and acceptance
+results are recorded in the rows above and linked follow-ups.
 
 Final logs are under `artifacts/desktop-workflows/`: `final-4ad7d53-quick.log`,
 `final-4ad7d53-extended.log`, `final-4ad7d53-release-build.log`, and

@@ -1,6 +1,6 @@
 # Native drag target verification — 2026-09-06
 
-Implementation `0a752bc`, including the target pump in `2728a8a`, addresses receiving-side target tracking after the [startup correction](drag-handoff-startup-2026-09-06.md). The native target regression fails with the old movement pump and passes with the correction. Physical Explorer acceptance on PC B remains open.
+Implementation `0a752bc`, including the target pump in `2728a8a`, addresses receiving-side target tracking after the [startup correction](drag-handoff-startup-2026-09-06.md). The native target regression fails with the old movement pump and passes with the correction. On 2026-09-07, the user confirmed the cross-PC Explorer drop was working after the 5.2.2 handoff.
 
 ## Installed 5.2.1 observations
 
@@ -63,9 +63,11 @@ DPI follow-up evidence: `drag-target-5.2.2-release-drop.json`, `drag-target-5.2.
 
 Final optimized reports are `drag-target-5.2.2-final-release-startup.json`, `drag-target-5.2.2-final-release-drop.json` and `drag-target-5.2.2-final-release-cancel.json`. Optimized marker helper SHA-256: `bdf6160093777fefb4280b998e2676cb9d022de4801f4be30246e8a9212df8f5`. The marker helper uses the final source in the package checkout, while the startup probe uses the exact tray executable included in the installer.
 
-## Physical retest
+## Physical verification
 
-Install the matching private 5.2.2 package on both PCs. Keep B's trusted-peer file auto-accept enabled. Drag one small regular file across the edge while holding the button, move within B's open Explorer folder, and release there. Verify the chosen folder receives a copy and A's original remains. Then verify Escape cancels without a drop or stuck button.
+On 2026-09-07, in response to the request to install the matching package on B and retry dragging into its open Explorer folder, the user reported that it was working correctly. This closes the reported chosen-folder drop failure. The result is user-reported; B's binary identity, reverse-direction drag, collision handling and physical cancellation were not independently verified.
+
+The requested verification procedure was to install the matching private 5.2.2 package on both PCs, keep B's trusted-peer file auto-accept enabled, drag one small regular file across the edge while holding the button, then move within B's open Explorer folder and release. Source preservation and Escape cancellation remain separate checks unless specifically reported.
 
 `Downloads/Boundless` is still the receipt cache; its copy can remain after a successful native drop. Success requires a copy at the chosen destination. The marker fixture qualifies native target tracking, drop and cancellation locally; it does not establish Explorer file-copy behavior on the second PC, every mixed-DPI layout, elevated target compatibility or slow-copy completion.
 
@@ -91,4 +93,4 @@ On the user's instruction to continue, A was found still running 5.2.1. The matc
 
 Fresh checks found one running service and one responsive installed tray, a healthy named-pipe API reporting daemon 5.2.2, and all five installed executable hashes matching the final package. `boundlessctl --json doctor --install` passed all 22 checks. The same trusted peer reconnected with unchanged identity, fingerprint and trust timestamp. Display keep-awake remained enabled and active; input was unlocked. The current layout places B to A's left. A pre-install JSON layout query was unsupported, so a before/after layout equality check was not established.
 
-Evidence is under `artifacts/local-install/5.2.2-2026-09-07/`: `before.json`, `after.json` and `msi-upgrade.log`. Only A was upgraded in this continuation. B's installed version and the physical Explorer drop remain to be checked with the matching package.
+Evidence is under `artifacts/local-install/5.2.2-2026-09-07/`: `before.json`, `after.json` and `msi-upgrade.log`. Only A was upgraded by the agent in this continuation. The user subsequently confirmed the Explorer drop was working; B's exact installed binary identity was not independently checked.
