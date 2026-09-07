@@ -91,3 +91,19 @@ acknowledging Prepared and Started in 293 ms before explicit cancellation. This
 check never authorized a drop or injected input. Its SHA-256 is
 `d4e950a40bdd1e60eeb5dba17f6dbeb85836697ad67cd0c5358bf70231cac194`;
 the report is `artifacts/drag-staging/native-release-startup-5.2.3.json`.
+
+## Local installed upgrade
+
+After the user accepted Windows UAC, the standard helper upgraded this PC from
+5.2.2 to 5.2.3 with MSI exit code zero. It gracefully closed the prior tray,
+verified and cleaned its protected installer staging copy, then restored one
+responsive tray and a healthy service.
+
+Fresh installed verification matched all five executable hashes to the package
+and passed all 22 `boundlessctl --json doctor --install` checks. Machine identity,
+peer identity and trust, and layout matched the pre-upgrade snapshot. The paired
+PC reconnected; exactly one service and one tray were running, with no duplicate
+standalone daemon. Reports and the MSI log are in
+`artifacts/local-install/5.2.3-2026-09-07/`; package provenance now records the
+verified local installation. PC B's upgrade and the physical filename/cleanup
+acceptance remain pending.
