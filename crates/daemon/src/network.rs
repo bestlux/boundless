@@ -95,6 +95,7 @@ struct InboundTransfer {
     temp_path: std::path::PathBuf,
     temp_file: tokio::fs::File,
     user_io: platform_windows::user_io::UserIoLease,
+    drag_staging: Option<platform_windows::user_io::OwnedDragStaging>,
 }
 
 pub fn start(state: AppState, listeners: Vec<TcpListener>) {
@@ -4301,6 +4302,7 @@ mod tests {
             "file-denied".to_string(),
             "payload.txt".to_string(),
             5,
+            false,
             &mut inbound_transfers,
             &mut writer,
             &mut frame_buffer,
@@ -4348,6 +4350,7 @@ mod tests {
             r"..\evil".to_string(),
             "payload.txt".to_string(),
             5,
+            false,
             &mut inbound_transfers,
             &mut writer,
             &mut frame_buffer,
@@ -4400,6 +4403,7 @@ mod tests {
             "file-flush-fails".to_string(),
             "payload.txt".to_string(),
             5,
+            false,
             &mut inbound_transfers,
             &mut writer,
             &mut frame_buffer,
@@ -4417,6 +4421,84 @@ mod tests {
             "failed initial credit flush must remove reserved inbound .part"
         );
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn inbound_drag_staging_preserves_names_and_leaves_receive_folder_untouched() {
+        let (state, peer_id, root) = state_with_peer_for_queue_test().await;
+        let receive_dir = root.join("received");
+        std::fs::create_dir_all(&receive_dir).unwrap();
+        std::fs::write(receive_dir.join("photo.png"), b"existing receipt").unwrap();
+        let mut config = state.file_transfer_config().await;
+        config.auto_accept_trusted_peers = true;
+        config.receive_dir = receive_dir.display().to_string();
+        state.update_file_transfer_config(config).await.unwrap();
+        let mut inbound = HashMap::new();
+        let mut writer = CaptureWriter::default();
+        let mut buffer = Vec::new();
+        for id in ["drag-one", "drag-two"] {
+            handle_file_start(
+                &state,
+                &peer_id,
+                Some(&peer_id),
+                peer_id.clone(),
+                id.into(),
+                "photo.png".into(),
+                3,
+                true,
+                &mut inbound,
+                &mut writer,
+                &mut buffer,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(inbound.len(), 2);
+        let mut first = inbound.remove("drag-one").unwrap();
+        let second = inbound.remove("drag-two").unwrap();
+        assert_ne!(first.final_path.parent(), second.final_path.parent());
+        for transfer in [&first, &second] {
+            assert_eq!(transfer.final_path.file_name().unwrap(), "photo.png");
+            assert!(transfer.final_path.starts_with(root.join("drag-staging")));
+            // The private directory keeps incomplete data out of receive-folder
+            // and broker publication; readiness does not need a path rename.
+            assert_eq!(transfer.final_path, transfer.temp_path);
+            assert!(transfer.temp_path.exists());
+        }
+        assert!(
+            state
+                .file_transfer_records()
+                .await
+                .iter()
+                .all(|record| record.final_path.is_none())
+        );
+        let directories = [
+            first.final_path.parent().unwrap().to_path_buf(),
+            second.final_path.parent().unwrap().to_path_buf(),
+        ];
+        first.temp_file.write_all(b"one").await.unwrap();
+        first.bytes_received = 3;
+        inbound.insert("drag-one".into(), first);
+        // A receipt can expire while bytes arrive. Completion must not leave a
+        // permanent receive-folder file or an orphaned unexposed stage.
+        handle_file_end(&state, "drag-one".into(), &mut inbound)
+            .await
+            .unwrap();
+        inbound::discard_inbound_transfer(second).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while directories.iter().any(|path| path.exists()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("completed and aborted private staging removed");
+        assert_eq!(
+            std::fs::read(receive_dir.join("photo.png")).unwrap(),
+            b"existing receipt"
+        );
+        assert_eq!(std::fs::read_dir(&receive_dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -4443,6 +4525,7 @@ mod tests {
             "file-accepted".to_string(),
             "payload.txt".to_string(),
             5,
+            false,
             &mut inbound_transfers,
             &mut writer,
             &mut frame_buffer,
@@ -4487,6 +4570,7 @@ mod tests {
             "active".to_string(),
             "file.txt".to_string(),
             3,
+            false,
             &mut inbound,
             &mut writer,
             &mut buffer,
@@ -4519,6 +4603,7 @@ mod tests {
             "new".to_string(),
             "new.txt".to_string(),
             3,
+            false,
             &mut inbound,
             &mut writer,
             &mut buffer,
@@ -4559,6 +4644,7 @@ mod tests {
             "file-credit".to_string(),
             "payload.txt".to_string(),
             6,
+            false,
             &mut inbound_transfers,
             &mut writer,
             &mut frame_buffer,

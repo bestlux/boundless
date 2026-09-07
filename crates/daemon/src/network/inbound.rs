@@ -32,6 +32,7 @@ pub(super) async fn handle_file_start<W>(
     transfer_id: String,
     file_name: String,
     total_bytes: u64,
+    drag: bool,
     inbound_transfers: &mut HashMap<String, InboundTransfer>,
     writer: &mut W,
     frame_buffer: &mut Vec<u8>,
@@ -150,10 +151,16 @@ where
         return Ok(());
     };
 
-    let reserved = match state
-        .reserve_incoming_file(peer_id, &file_name, total_bytes)
-        .await
-    {
+    let reservation = if drag {
+        state
+            .reserve_incoming_drag_file(&file_name, total_bytes)
+            .await
+    } else {
+        state
+            .reserve_incoming_file(peer_id, &file_name, total_bytes)
+            .await
+    };
+    let reserved = match reservation {
         Ok(reserved) => reserved,
         Err(error) => {
             state
@@ -179,7 +186,7 @@ where
     };
 
     let file_name = reserved.sanitized_name;
-    let final_path = reserved.final_path.clone();
+    let final_path = (!drag).then(|| reserved.final_path.clone());
     inbound_transfers.insert(
         transfer_id.clone(),
         InboundTransfer {
@@ -192,6 +199,7 @@ where
             temp_path: reserved.temp_path,
             temp_file: reserved.temp_file,
             user_io: reserved.user_io,
+            drag_staging: reserved.drag_staging,
         },
     );
     state
@@ -575,23 +583,40 @@ pub(super) async fn handle_file_end(
     }
     drop(transfer.temp_file);
 
-    match state
-        .complete_incoming_file(
-            &transfer.peer_id,
-            transfer.file_name.clone(),
-            &transfer.temp_path,
-            &transfer.final_path,
-            transfer.bytes_received,
-            &transfer.user_io,
-        )
+    let completion = if let Some(staging) = &transfer.drag_staging {
+        async {
+            state.ensure_file_transfer_enabled().await?;
+            staging.publish().await?;
+            Ok(transfer.final_path.clone())
+        }
         .await
-    {
+    } else {
+        state
+            .complete_incoming_file(
+                &transfer.peer_id,
+                transfer.file_name.clone(),
+                &transfer.temp_path,
+                &transfer.final_path,
+                transfer.bytes_received,
+                &transfer.user_io,
+            )
+            .await
+    };
+    match completion {
         Ok(path) => {
             state
-                .mark_file_transfer_completed(&transfer_id, Some(path.clone()))
+                .mark_file_transfer_completed(
+                    &transfer_id,
+                    transfer.drag_staging.is_none().then(|| path.clone()),
+                )
                 .await;
             state
-                .complete_shell_file_receipt(&transfer.peer_id, &transfer_id, &path)
+                .complete_shell_file_receipt(
+                    &transfer.peer_id,
+                    &transfer_id,
+                    &path,
+                    transfer.drag_staging,
+                )
                 .await;
             info!(
                 peer_id = %transfer.peer_id,
@@ -618,7 +643,9 @@ pub(super) async fn handle_file_end(
                 error = ?error,
                 "failed to store inbound file payload"
             );
-            let _ = transfer.user_io.remove_file(transfer.temp_path).await;
+            if transfer.drag_staging.is_none() {
+                let _ = transfer.user_io.remove_file(transfer.temp_path).await;
+            }
         }
     }
 
@@ -686,10 +713,13 @@ pub(super) async fn discard_inbound_transfer(transfer: InboundTransfer) {
         temp_path,
         temp_file,
         user_io,
+        drag_staging,
         ..
     } = transfer;
     drop(temp_file);
-    let _ = user_io.remove_file(temp_path).await;
+    if drag_staging.is_none() {
+        let _ = user_io.remove_file(temp_path).await;
+    }
 }
 
 async fn validate_transfer_authority(state: &AppState, transfer: &InboundTransfer) -> Result<()> {

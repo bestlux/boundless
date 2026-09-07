@@ -1,6 +1,130 @@
 use super::*;
 const SID: &str = "S-1-5-21-1000-2000-3000-1001";
 
+#[cfg(windows)]
+#[tokio::test]
+async fn drag_staging_cleanup_waits_for_confirmed_native_completion_even_after_cancel() {
+    use platform_windows::user_io::{OwnedDragStaging, UserIoLease};
+    use std::io::Write;
+    for (cancelled, confirmed) in [(false, true), (true, true), (true, false)] {
+        let (state, root, peer, _) = fixture().await;
+        state
+            .config
+            .write()
+            .await
+            .file_transfer
+            .auto_accept_trusted_peers = true;
+        let id = uuid::Uuid::new_v4().to_string();
+        state
+            .admit_shell_file_receipt(&peer, &id, true)
+            .await
+            .unwrap();
+        // Fixture broker identity is deliberately fake; stage file I/O under
+        // the actual test user without changing the broker's authority tests.
+        let lease = UserIoLease::capture(None).await.unwrap();
+        let (staging, mut file) =
+            OwnedDragStaging::create(lease, root.join("staging"), "original.txt".into())
+                .await
+                .unwrap();
+        file.write_all(b"original content").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        staging.publish().await.unwrap();
+        let path = staging.final_path().to_path_buf();
+        let stage_dir = path.parent().unwrap().to_path_buf();
+        state
+            .complete_shell_file_receipt(&peer, &id, &path, Some(staging))
+            .await;
+        let (_, commands, _) = state.shell_drag_projection(true).await;
+        assert!(commands.iter().any(|command| matches!(command, ShellDragCommand::PrepareRemote { id: current, .. } if current == &id)));
+        if cancelled {
+            state.cancel_shell_drag(&id).await;
+            assert!(state.shell_files.lock().await.receipts.is_empty());
+            assert_eq!(state.shell_files.lock().await.retired_drag_staging.len(), 1);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"original content");
+        state
+            .process_shell_drag_events(vec![ShellDragEvent::RemoteFinished {
+                id,
+                dropped: !cancelled,
+                completion_confirmed: confirmed,
+            }])
+            .await;
+        assert!(
+            state
+                .shell_files
+                .lock()
+                .await
+                .retired_drag_staging
+                .is_empty()
+        );
+        if confirmed {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while stage_dir.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("confirmed completed staging removed");
+        } else {
+            // A forced stop can race Explorer's Drop callback. It must keep the
+            // backing file even though the bounded in-memory owner is retired.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(std::fs::read(&path).unwrap(), b"original content");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn drag_staging_cancelled_before_native_preparation_is_cleaned() {
+    use platform_windows::user_io::{OwnedDragStaging, UserIoLease};
+    let (state, root, peer, _) = fixture().await;
+    state
+        .config
+        .write()
+        .await
+        .file_transfer
+        .auto_accept_trusted_peers = true;
+    let id = uuid::Uuid::new_v4().to_string();
+    state
+        .admit_shell_file_receipt(&peer, &id, true)
+        .await
+        .unwrap();
+    let (staging, file) = OwnedDragStaging::create(
+        UserIoLease::capture(None).await.unwrap(),
+        root.join("staging"),
+        "original.txt".into(),
+    )
+    .await
+    .unwrap();
+    drop(file);
+    staging.publish().await.unwrap();
+    let path = staging.final_path().to_path_buf();
+    let stage_dir = path.parent().unwrap().to_path_buf();
+    state
+        .complete_shell_file_receipt(&peer, &id, &path, Some(staging))
+        .await;
+    state.cancel_shell_drag(&id).await;
+    assert!(
+        state
+            .shell_files
+            .lock()
+            .await
+            .retired_drag_staging
+            .is_empty()
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while stage_dir.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("unexposed staging removed");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 fn client() -> Option<InputBrokerClientIdentity> {
     Some(InputBrokerClientIdentity {
         process_id: Some(100),
@@ -115,7 +239,7 @@ async fn prior_native_image_write_is_reconciled_before_new_file_publication() {
             .await
             .unwrap();
         state
-            .complete_shell_file_receipt(&peer, &id, &root.join("new-file.txt"))
+            .complete_shell_file_receipt(&peer, &id, &root.join("new-file.txt"), None)
             .await;
         let current = match mode {
             "new_user_copy" => 9,
@@ -237,7 +361,7 @@ async fn received_file_retires_reconnect_replay_but_allows_a_later_identical_cop
         .await
         .unwrap();
     state
-        .complete_shell_file_receipt(&peer, &id, &root.join("received.txt"))
+        .complete_shell_file_receipt(&peer, &id, &root.join("received.txt"), None)
         .await;
     state
         .exchange_shell_file_broker(
@@ -345,11 +469,11 @@ async fn receipt_requires_consent_and_preserves_admission_sequence_and_peer() {
         .await
         .expect("consent admits receipt");
     state
-        .complete_shell_file_receipt("another-peer", &id, &root.join("other"))
+        .complete_shell_file_receipt("another-peer", &id, &root.join("other"), None)
         .await;
     assert!(state.shell_files.lock().await.receipts[&id].path.is_none());
     state
-        .complete_shell_file_receipt(&peer, &id, &root.join("received.txt"))
+        .complete_shell_file_receipt(&peer, &id, &root.join("received.txt"), None)
         .await;
     let reply = state
         .exchange_shell_file_broker(
@@ -512,7 +636,7 @@ async fn receiver_drag_expires_without_source_liveness_and_cannot_restart_after_
         .await
         .expect("receipt");
     state
-        .complete_shell_file_receipt(&peer, &id, &root.join("received.txt"))
+        .complete_shell_file_receipt(&peer, &id, &root.join("received.txt"), None)
         .await;
     state
         .shell_files
@@ -639,7 +763,7 @@ async fn newer_remote_receipt_can_follow_own_publication_but_not_a_users_new_cop
         .await
         .expect("second");
     state
-        .complete_shell_file_receipt(&peer, &first, &root.join("first.txt"))
+        .complete_shell_file_receipt(&peer, &first, &root.join("first.txt"), None)
         .await;
     state
         .exchange_shell_file_broker(
@@ -668,7 +792,7 @@ async fn newer_remote_receipt_can_follow_own_publication_but_not_a_users_new_cop
         .await
         .expect("third");
     state
-        .complete_shell_file_receipt(&peer, &second, &root.join("second.txt"))
+        .complete_shell_file_receipt(&peer, &second, &root.join("second.txt"), None)
         .await;
     state
         .exchange_shell_file_broker(
@@ -744,7 +868,7 @@ async fn clipboard_ready_ack_is_bound_to_peer_transfer_and_latest_attempt() {
         .await
         .expect("receipt");
     state
-        .complete_shell_file_receipt(&peer, &incoming, &root.join("received.txt"))
+        .complete_shell_file_receipt(&peer, &incoming, &root.join("received.txt"), None)
         .await;
     state
         .exchange_shell_file_broker(

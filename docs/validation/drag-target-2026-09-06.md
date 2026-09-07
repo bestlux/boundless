@@ -69,7 +69,7 @@ On 2026-09-07, in response to the request to install the matching package on B a
 
 The requested verification procedure was to install the matching private 5.2.2 package on both PCs, keep B's trusted-peer file auto-accept enabled, drag one small regular file across the edge while holding the button, then move within B's open Explorer folder and release. Source preservation and Escape cancellation remain separate checks unless specifically reported.
 
-`Downloads/Boundless` is still the receipt cache; its copy can remain after a successful native drop. Success requires a copy at the chosen destination. The marker fixture qualifies native target tracking, drop and cancellation locally; it does not establish Explorer file-copy behavior on the second PC, every mixed-DPI layout, elevated target compatibility or slow-copy completion.
+In 5.2.2, `Downloads/Boundless` is still the receipt cache; its copy can remain after a successful native drop. The user subsequently reported this duplicate and its filename-collision side effect; the [temporary staging follow-up](drag-staging-2026-09-07.md) tracks their correction. Success for this target fix requires a copy at the chosen destination. The marker fixture qualifies native target tracking, drop and cancellation locally; it does not establish Explorer file-copy behavior on the second PC, every mixed-DPI layout, elevated target compatibility or slow-copy completion.
 
 ## Final private package
 

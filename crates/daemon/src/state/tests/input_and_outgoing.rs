@@ -1818,7 +1818,7 @@ async fn transfer_center_incoming_progress_is_monotonic_and_keeps_final_path() {
             peer_id,
             "received.bin".to_string(),
             10,
-            final_path.clone(),
+            Some(final_path.clone()),
         )
         .await;
     state.mark_file_transfer_progress(&transfer_id, 6).await;

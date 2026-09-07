@@ -63,7 +63,7 @@ impl AppState {
         peer_id: String,
         file_name: String,
         total_bytes: u64,
-        final_path: PathBuf,
+        final_path: Option<PathBuf>,
     ) {
         let now = Utc::now();
         self.push_file_transfer_record(FileTransferRecord {
@@ -77,7 +77,7 @@ impl AppState {
             total_bytes,
             failure_reason: None,
             source_path: None,
-            final_path: Some(final_path),
+            final_path,
             queued_at: now,
             updated_at: now,
         })

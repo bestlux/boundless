@@ -1,0 +1,68 @@
+# Drag temporary storage — 2026-09-07
+
+After confirming that private 5.2.2 correctly dropped into the selected Explorer
+folder, the user reported an extra copy in Downloads/Boundless. An existing file
+there also caused a numbered filename to propagate to the drop destination.
+The [previous target fix](drag-target-2026-09-06.md) remains the baseline.
+
+## Cause and correction
+
+`ShellFileStart { drag: true }` previously reserved the same permanent receipt
+path as ordinary received files. The native CF_HDROP data object therefore
+offered the receipt folder's collision-adjusted filename to Explorer.
+
+Drag transfers now reserve a unique temporary directory beneath the selected
+user's LocalAppData/Boundless/drag-staging. Each staged file keeps its sanitized
+original basename. Ordinary file receipt and clipboard copy/paste continue to
+use their configured receive folder. Existing Downloads/Boundless files are
+left alone; Explorer still owns collision handling at the actual drop target.
+
+The daemon retains staging ownership through native completion, including
+cancellation that retires the visible receipt first. The native broker reports
+whether DoDragDrop actually returned and closes the helper before acknowledging
+completion. Only that confirmation, or cancellation before native preparation,
+allows cleanup. Forced termination or broker loss can leave a hidden temporary
+file: a timeout does not prove Explorer finished copying. Cleanup is one
+authorized best-effort attempt; a sharing or permission failure also retains the
+private file. This change does not introduce automatic orphan deletion.
+
+Filesystem operations use the captured user authority. Cleanup validates owned
+file identity and deletes by handle; it does not recursively remove directories
+or remove a substituted file. Temporary paths are excluded from permanent Files
+receipt actions. The [network ownership map](../architecture/network-v1.md)
+records these lifetime boundaries.
+
+## Verification
+
+The final `scripts/dev/test-suite.ps1 -Profile quick` passed 890 tests with nine
+intentional opt-in skips, formatting, workspace all-target Clippy with warnings
+denied, and functional measurement contracts. The log is
+`artifacts/drag-staging/final-quick.log`.
+
+Focused checks passed for independent original basenames, preservation of
+existing receive-folder files, completed and aborted transfer cleanup, cleanup
+before native exposure, confirmed completion after cancellation, and retention
+after unconfirmed termination. Windows storage tests cover file replacement,
+native reader sharing, original user authority and live-drag sibling config
+saves. The [review record](drag-staging-review-2026-09-07.md) distinguishes the
+completed lifecycle review, the corrected sibling-lock regression, and the
+interrupted deeper storage probe.
+
+The interactive marker target fixture did not receive drag events on the current
+desktop from either the candidate debug helper or the unchanged, previously
+qualified 5.2.2 optimized helper. Both reported Prepared/Started, then Cancelled.
+A temporary fixture diagnostic found its window visible but not selected by
+Windows hit-testing at the reported pointer. The candidate helper hash is
+`8e3121f9841f3f16ce7ba6f3d5ac8681a0dae7b88ec7c9a77df684dce21fe40f`;
+the prior helper retained its recorded 5.2.2 hash. No passing native target result
+is claimed for this follow-up. Experimental fixture changes were removed.
+Reports are under `artifacts/drag-staging/`, including
+`native-debug-drop.json`, `native-prior-5.2.2-comparison.json`, and
+`native-debug-target-bounds.json`.
+
+Physical acceptance on a matching package remains pending: drag a small file
+whose original basename already exists in Downloads/Boundless, confirm the
+chosen Explorer destination receives the original name and contents, and confirm
+the successful drag adds no permanent receive-folder copy. Repeat the drag into
+another empty folder. A collision at the chosen destination follows Explorer's
+normal behavior.

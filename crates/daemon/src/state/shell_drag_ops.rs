@@ -97,7 +97,7 @@ impl AppState {
             .filter(|receipt| receipt.delivery == ShellFileDelivery::Drag)
             .map(|receipt| receipt.peer_id.clone());
         if incoming.is_some() {
-            files.receipts.remove(id);
+            files.retire_receipt(id);
         }
         if source.is_none() && incoming.is_none() {
             return;
@@ -112,7 +112,8 @@ impl AppState {
             files.cancelled_drags.pop_front();
         }
         files.cancelled_drags.push_back(id.to_string());
-        files.status = "File drag cancelled. Any completed receipt remains in Files; the source was not moved.".into();
+        files.status =
+            "File drag cancelled. The source file is unchanged; drag it again to retry.".into();
         drop(files);
         if let Some((peer, stage)) = source {
             self.cancel_outbound_file_transfer(&peer, id, "shell_drag_cancelled")
@@ -172,7 +173,7 @@ impl AppState {
                     files.source_drag = None;
                     remember_shell_cancellation(&mut files, peer_id, id);
                     files.status =
-                        "File copied to the drop target. A receipt remains in Files.".into();
+                        "File copied to the drop target. The source file is unchanged.".into();
                 }
                 ShellDragPhase::Cancel => {
                     drop(files);
@@ -386,11 +387,27 @@ impl AppState {
                             .await;
                     }
                 }
-                ShellDragEvent::RemoteFinished { id, dropped } => {
+                ShellDragEvent::RemoteFinished {
+                    id,
+                    dropped,
+                    completion_confirmed,
+                } => {
                     let mut files = self.shell_files.lock().await;
                     let receipt = files.receipts.remove(&id);
                     if let Some(receipt) = &receipt {
                         remember_shell_cancellation(&mut files, &receipt.peer_id, &id);
+                        if completion_confirmed && let Some(staging) = &receipt.drag_staging {
+                            staging.confirm_finished();
+                        }
+                    }
+                    if let Some(index) = files
+                        .retired_drag_staging
+                        .iter()
+                        .position(|(retired, _)| retired == &id)
+                        && let Some((_, staging)) = files.retired_drag_staging.remove(index)
+                        && completion_confirmed
+                    {
+                        staging.confirm_finished();
                     }
                     drop(files);
                     if let Some(receipt) = receipt {
@@ -553,6 +570,10 @@ impl AppState {
                 match receipt.drag_stage {
                     IncomingDragStage::Receiving | IncomingDragStage::Preparing => {
                         receipt.drag_stage = IncomingDragStage::Preparing;
+                        receipt.native_exposed = true;
+                        if let Some(staging) = &receipt.drag_staging {
+                            staging.mark_exposed();
+                        }
                         commands.push(ShellDragCommand::PrepareRemote {
                             id: id.clone(),
                             path: path.to_string_lossy().into_owned(),

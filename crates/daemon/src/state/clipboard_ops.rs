@@ -50,6 +50,7 @@ pub(crate) struct ReservedIncomingFile {
     pub(crate) temp_path: PathBuf,
     pub(crate) temp_file: tokio::fs::File,
     pub(crate) user_io: platform_windows::user_io::UserIoLease,
+    pub(crate) drag_staging: Option<platform_windows::user_io::OwnedDragStaging>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1752,6 +1753,41 @@ impl AppState {
             .await
     }
 
+    pub(crate) async fn reserve_incoming_drag_file(
+        &self,
+        file_name: &str,
+        size_bytes: u64,
+    ) -> Result<ReservedIncomingFile> {
+        self.ensure_file_transfer_enabled().await?;
+        validate_transfer_size_with_limit(size_bytes, self.file_transfer_max_bytes().await)?;
+        let sanitized_name = sanitize_incoming_file_name(file_name)?;
+        let user_io = self.user_io_lease().await?;
+        // Test fixtures stay inside their own user-owned temporary directory.
+        #[cfg(test)]
+        let root = self
+            .config_path
+            .parent()
+            .expect("fixture directory")
+            .join("drag-staging");
+        #[cfg(not(test))]
+        let root = user_io.default_drag_staging_dir().await?;
+        let (staging, file) = platform_windows::user_io::OwnedDragStaging::create(
+            user_io.clone(),
+            root,
+            sanitized_name.clone(),
+        )
+        .await?;
+        self.ensure_file_transfer_enabled().await?;
+        Ok(ReservedIncomingFile {
+            sanitized_name,
+            final_path: staging.final_path().to_path_buf(),
+            temp_path: staging.temp_path().to_path_buf(),
+            temp_file: tokio::fs::File::from_std(file),
+            user_io,
+            drag_staging: Some(staging),
+        })
+    }
+
     #[cfg(test)]
     pub async fn store_incoming_file_from_temp(
         &self,
@@ -1916,6 +1952,7 @@ fn reserve_incoming_file_path(
                     temp_path,
                     temp_file: tokio::fs::File::from_std(temp_file),
                     user_io,
+                    drag_staging: None,
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1942,6 +1979,7 @@ fn reserve_incoming_file_path(
         temp_path,
         temp_file: tokio::fs::File::from_std(temp_file),
         user_io,
+        drag_staging: None,
     })
 }
 

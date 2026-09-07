@@ -21,6 +21,7 @@ pub(super) struct ShellFileState {
     remote_clipboard_baseline: Option<u64>,
     attempted_targets: HashSet<String>,
     receipts: HashMap<String, PendingShellReceipt>,
+    retired_drag_staging: VecDeque<(String, platform_windows::user_io::OwnedDragStaging)>,
     status: String,
     native_available: bool,
     source_drag: Option<OutgoingShellDrag>,
@@ -34,6 +35,8 @@ struct PendingShellReceipt {
     peer_id: String,
     expected_sequence: u64,
     path: Option<PathBuf>,
+    drag_staging: Option<platform_windows::user_io::OwnedDragStaging>,
+    native_exposed: bool,
     delivery: ShellFileDelivery,
     created_at: Instant,
     drag_stage: IncomingDragStage,
@@ -42,6 +45,38 @@ struct PendingShellReceipt {
 }
 
 include!("shell_drag_ops.rs");
+
+impl ShellFileState {
+    fn retire_receipt(&mut self, id: &str) -> Option<PendingShellReceipt> {
+        let mut receipt = self.receipts.remove(id)?;
+        // Cancellation can race the native Drop callback. Retain ownership
+        // until its completion acknowledgment, even after routing is revoked.
+        if receipt.native_exposed
+            && let Some(staging) = receipt.drag_staging.take()
+        {
+            if self.retired_drag_staging.len() == SHELL_RECEIPT_LIMIT {
+                // An unconfirmed native operation never becomes safe merely
+                // because it ages out. Its hidden staging remains on disk.
+                self.retired_drag_staging.pop_front();
+            }
+            self.retired_drag_staging
+                .push_back((id.to_string(), staging));
+        }
+        Some(receipt)
+    }
+
+    fn retain_receipts(&mut self, keep: impl Fn(&str, &PendingShellReceipt) -> bool) {
+        let retired = self
+            .receipts
+            .iter()
+            .filter(|(id, receipt)| !keep(id, receipt))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in retired {
+            self.retire_receipt(&id);
+        }
+    }
+}
 
 impl AppState {
     pub(super) async fn shell_source_sequence_is_current(&self, sequence: u64) -> bool {
@@ -80,7 +115,7 @@ impl AppState {
     }
 
     pub(crate) async fn supersede_shell_clipboard_receipts(&self, peer_id: &str) {
-        self.shell_files.lock().await.receipts.retain(|_, receipt| {
+        self.shell_files.lock().await.retain_receipts(|_, receipt| {
             receipt.peer_id != peer_id || receipt.delivery != ShellFileDelivery::Clipboard
         });
     }
@@ -92,7 +127,7 @@ impl AppState {
             .get(id)
             .is_some_and(|receipt| receipt.peer_id == peer_id)
         {
-            let receipt = files.receipts.remove(id).expect("matched receipt");
+            let receipt = files.retire_receipt(id).expect("matched receipt");
             if receipt.delivery == ShellFileDelivery::Drag {
                 remember_shell_cancellation(&mut files, peer_id, id);
                 if files.cancelled_drags.len() == SHELL_RECEIPT_LIMIT {
@@ -194,9 +229,7 @@ impl AppState {
         {
             anyhow::bail!("shell_receipt_cancelled");
         }
-        files
-            .receipts
-            .retain(|_, receipt| receipt.created_at.elapsed() < SHELL_RECEIPT_LIFETIME);
+        files.retain_receipts(|_, receipt| receipt.created_at.elapsed() < SHELL_RECEIPT_LIFETIME);
         if files.receipts.len() >= SHELL_RECEIPT_LIMIT || files.receipts.contains_key(transfer_id) {
             anyhow::bail!("shell_receipt_capacity");
         }
@@ -223,6 +256,8 @@ impl AppState {
                 peer_id: peer_id.to_string(),
                 expected_sequence: sequence,
                 path: None,
+                drag_staging: None,
+                native_exposed: false,
                 delivery: if drag {
                     ShellFileDelivery::Drag
                 } else {
@@ -242,11 +277,13 @@ impl AppState {
         peer_id: &str,
         transfer_id: &str,
         path: &Path,
+        drag_staging: Option<platform_windows::user_io::OwnedDragStaging>,
     ) {
         if let Some(receipt) = self.shell_files.lock().await.receipts.get_mut(transfer_id)
             && receipt.peer_id == peer_id
         {
             receipt.path = Some(path.to_path_buf());
+            receipt.drag_staging = drag_staging;
         }
     }
 
@@ -327,7 +364,7 @@ impl AppState {
             files.latest_outgoing_receipt = None;
             files.clipboard_sequence = Some(exchange.clipboard_sequence);
         }
-        files.receipts.retain(|id, receipt| {
+        files.retain_receipts(|id, receipt| {
             receipt.created_at.elapsed() < SHELL_RECEIPT_LIFETIME && !failed.contains(id)
         });
         if let Some(id) = files.latest_outgoing_receipt.clone()

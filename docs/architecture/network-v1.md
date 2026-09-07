@@ -65,7 +65,10 @@ Related design notes:
 Desktop file coordination is owned by `state/shell_file_ops.rs` and
 `state/shell_drag_ops.rs`. The authenticated session dispatches shell intent and
 control messages; file bytes still use the existing file credit, selected-user
-I/O, receipt-folder policy and content-validation pipeline. A peer- and
+I/O and content-validation pipeline. Clipboard and ordinary file transfers keep
+the receipt-folder policy. Drag transfers instead reserve a unique directory in
+the selected user's LocalAppData/Boundless/drag-staging, retaining the original
+sanitized basename independently of receive-folder name collisions. A peer- and
 transfer-bound receipt result distinguishes clipboard publication from transfer
 completion. Local file paths stay on the authenticated local broker interface.
 
@@ -76,6 +79,17 @@ subsequent physical source release authorizes the receiving OLE drop. The
 receiver runs in a bounded child process so a blocked OLE callback can be
 cancelled by ending that exact child. Broker loss, stale leases and cancellation
 revoke drag authority independently of successful file receipt.
+
+The daemon owns each drag's temporary file from reservation through native
+completion. A genuine return from the synchronous Windows OLE drop, followed
+by closing the helper, permits cleanup of that exact owned file. Cancelled
+receipts retain bounded ownership while waiting for this acknowledgment. A
+forced helper termination or lost broker does not prove the target finished
+reading: unconfirmed staging is retained in the hidden staging directory, with
+no age-based deletion in this implementation. Cleanup impersonates the original
+selected user and validates file identity; it never recursively deletes a
+directory or deletes an unrelated replacement. Temporary paths are not exposed
+as permanent Files receipts. Existing files in Downloads/Boundless are untouched.
 
 - A trusted peer may reach the daemon through either a locally initiated outbound connection or a reverse-initiated inbound connection. A nonpreferred direction is accepted when it is the only authenticated route, preserving one-sided LAN reachability.
 - When both physical directions race, both peers derive the same preferred connection: the lexicographically smaller machine id initiates it. The preferred authenticated session replaces and cancels an already claimed nonpreferred session; later nonpreferred duplicates cannot displace it.
