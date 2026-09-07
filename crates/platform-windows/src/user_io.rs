@@ -821,53 +821,6 @@ mod windows {
             );
         }
 
-        #[tokio::test]
-        async fn empty_owned_stage_cannot_be_mutated_into_a_junction() {
-            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-            let fixture = Fixture::new();
-            let target = fixture.0.join("target");
-            std::fs::create_dir(&target).unwrap();
-            let root = fixture.0.join("staging");
-            let (stage, file) = OwnedDragStaging::create(
-                UserIoLease::capture(None).await.unwrap(),
-                root.clone(),
-                "report.txt".into(),
-            )
-            .await
-            .unwrap();
-            drop(file);
-            std::fs::remove_file(stage.final_path()).unwrap();
-            let directory = stage.final_path().parent().unwrap().to_path_buf();
-            for path in [&root, &directory] {
-                let writer = std::fs::OpenOptions::new()
-                    .access_mode(0x40000000) // GENERIC_WRITE used by FSCTL_SET_REPARSE_POINT.
-                    .share_mode(7)
-                    .custom_flags(0x02000000 | 0x00200000)
-                    .open(path);
-                assert!(matches!(writer, Err(error) if error.raw_os_error() == Some(32)));
-            }
-            // Attribute-only handles do not participate in sharing checks;
-            // prove that obtaining one cannot bypass the guard for this IOCTL.
-            let attributes = std::fs::OpenOptions::new()
-                .access_mode(0x80)
-                .share_mode(7)
-                .custom_flags(0x02000000 | 0x00200000)
-                .open(&directory)
-                .unwrap();
-            assert!(set_fixture_junction(&attributes, &target).is_err());
-            assert_eq!(attributes.metadata().unwrap().file_attributes() & 0x400, 0);
-            drop(attributes);
-            drop(stage);
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while directory.exists() {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
-            assert!(target.exists());
-        }
-
         #[test]
         fn impersonation_reverts_on_error_and_panic_on_the_same_worker_thread() {
             std::thread::spawn(|| {

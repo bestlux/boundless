@@ -142,7 +142,7 @@ mod platform {
     use anyhow::{Context, bail};
     use std::{
         ffi::OsStr,
-        fs::{self, OpenOptions},
+        fs::OpenOptions,
         mem,
         os::windows::{
             ffi::OsStrExt,
@@ -157,12 +157,14 @@ mod platform {
         Wdk::{
             Foundation::OBJECT_ATTRIBUTES,
             Storage::FileSystem::{
-                FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+                FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
                 FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
             },
         },
         Win32::{
-            Foundation::{OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING},
+            Foundation::{
+                OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
+            },
             Storage::FileSystem::{
                 DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
                 FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
@@ -182,9 +184,10 @@ mod platform {
 
     #[derive(Debug)]
     pub(super) struct Storage {
-        // These reject rename/reparse replacement of every path component while
-        // a path may be consumed by Explorer. The stage itself is created and
-        // pinned atomically; cleanup never walks a mutable directory tree.
+        // Retain each ancestor against rename while permitting unrelated sibling
+        // writes. Resolve descendants by handle with OBJ_DONT_REPARSE, then
+        // validate their directory metadata; sharing alone does not block changes
+        // through WRITE_ATTRIBUTES. The UUID stage is created atomically.
         _parents: Vec<File>,
         directory: File,
         final_name: String,
@@ -289,28 +292,33 @@ mod platform {
         {
             bail!("drag staging root must be an absolute local path");
         }
-        let mut current = PathBuf::from(prefix.as_os_str());
-        current.push(Path::new(r"\"));
-        let mut guards = vec![pin_directory(&current)?];
+        let mut volume_root = PathBuf::from(prefix.as_os_str());
+        volume_root.push(Path::new(r"\"));
+        let mut guards = vec![pin_volume_root(&volume_root)?];
         for component in components {
             let Component::Normal(name) = component else {
                 bail!("drag staging root cannot contain relative components");
             };
-            current.push(name);
-            match fs::create_dir(&current) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error).context("create drag staging ancestry"),
-            }
-            guards.push(pin_directory(&current)?);
+            let directory = open_relative(
+                guards.last().expect("retained ancestor"),
+                name.to_str()
+                    .context("drag staging ancestry must be Unicode")?,
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_OPEN_IF,
+                FILE_DIRECTORY_FILE,
+            )
+            .context("open drag staging ancestor relative to its parent")?;
+            validate_directory(&directory)?;
+            guards.push(directory);
         }
         Ok(guards)
     }
 
-    fn pin_directory(path: &Path) -> Result<File> {
+    fn pin_volume_root(path: &Path) -> Result<File> {
         let file = OpenOptions::new()
             .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
             .context("pin drag staging directory")?;
@@ -345,7 +353,7 @@ mod platform {
             Length: mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
             RootDirectory: parent.as_raw_handle(),
             ObjectName: &mut name,
-            Attributes: OBJ_CASE_INSENSITIVE,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
             ..Default::default()
         };
         let mut handle = ptr::null_mut();
@@ -673,6 +681,33 @@ mod tests {
         stage.confirm_finished();
         drop(stage);
         removed(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn live_drag_allows_sibling_atomic_saves_and_renames() {
+        let fixture = Fixture::new();
+        let (stage, file) = fixture.create("report.txt").await;
+        drop(file);
+        stage.publish().await.unwrap();
+        stage.mark_exposed();
+        let cache_root = fixture.0.join("staging");
+        for parent in [&fixture.0, &cache_root] {
+            let config = parent.join("config.json");
+            let next = parent.join("config.tmp");
+            fs::write(&config, b"old fixture configuration").unwrap();
+            fs::write(&next, b"new fixture configuration").unwrap();
+            fs::rename(&next, &config).expect("sibling atomic save while drag is live");
+            assert_eq!(fs::read(&config).unwrap(), b"new fixture configuration");
+            let source = parent.join("ordinary.tmp");
+            let destination = parent.join("ordinary.txt");
+            fs::write(&source, b"ordinary sibling").unwrap();
+            fs::rename(&source, &destination).expect("sibling rename while drag is live");
+            assert_eq!(fs::read(&destination).unwrap(), b"ordinary sibling");
+        }
+        let directory = stage.final_path().parent().unwrap().to_path_buf();
+        stage.confirm_finished();
+        drop(stage);
+        removed(&directory).await;
     }
 
     #[test]
