@@ -71,7 +71,7 @@ Install the matching private 5.2.2 package on both PCs. Keep B's trusted-peer fi
 
 ## Final private package
 
-The retest package contains implementation `0a752bc86f7fff314630885e4509fcad57345cd5`. Package revision `7aeb220cd0e94828d3766ef4a82b03dd94540b55` differs from that source only in 22 version/changelog files. Peer protocol remains 4.6.0 and IPC revision remains 9. No installation, push or publication was performed for this follow-up.
+The retest package contains implementation `0a752bc86f7fff314630885e4509fcad57345cd5`. Package revision `7aeb220cd0e94828d3766ef4a82b03dd94540b55` differs from that source only in 22 version/changelog files. Peer protocol remains 4.6.0 and IPC revision remains 9. The package was initially delivered without installation; the subsequent local upgrade is recorded below. No push or publication was performed.
 
 The locked optimized build passed for all five executables. MSI construction, MSI/binary versions, release consistency, exact ZIP entry/checksum validation and read-only MSI administrator-consent cleanup checks passed. The final ZIP contains the matching MSI and helper, `Install.cmd`, README and checksums; installation requires no package download.
 
@@ -84,3 +84,11 @@ Use `artifacts/local-packages/5.2.2-drag-target-final/`:
 | `Boundless-5.2.2-windows-x64-install.ps1` | 462,136 | `60115b1ba670b5a2ac2f26306568184f338e40c6bb32df904ccc55a55b6864fe` |
 
 `provenance.json`, `SHA256SUMS.txt` and `msi-metadata-validation.json` accompany those assets. Final build logs are `drag-target-5.2.2-final-release-build.log` and `drag-target-5.2.2-final-package.log` under `artifacts/desktop-workflows/`.
+
+## Local installed upgrade — 2026-09-07
+
+On the user's instruction to continue, A was found still running 5.2.1. The matching 5.2.2 helper and MSI were rehashed against package provenance, then the helper was launched from the normal desktop user session. It completed its elevation/MSI flow with exit 0, stopped the old tray without force-killing it, and verified the service and replacement tray.
+
+Fresh checks found one running service and one responsive installed tray, a healthy named-pipe API reporting daemon 5.2.2, and all five installed executable hashes matching the final package. `boundlessctl --json doctor --install` passed all 22 checks. The same trusted peer reconnected with unchanged identity, fingerprint and trust timestamp. Display keep-awake remained enabled and active; input was unlocked. The current layout places B to A's left. A pre-install JSON layout query was unsupported, so a before/after layout equality check was not established.
+
+Evidence is under `artifacts/local-install/5.2.2-2026-09-07/`: `before.json`, `after.json` and `msi-upgrade.log`. Only A was upgraded in this continuation. B's installed version and the physical Explorer drop remain to be checked with the matching package.
