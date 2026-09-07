@@ -50,13 +50,13 @@ use windows::{
                 IDropSource_Impl, IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize,
                 RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
             },
-            SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS},
+            SystemServices::{MK_CONTROL, MK_LBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS},
             Threading::GetCurrentThreadId,
         },
         UI::{
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-                SendInput, VK_ESCAPE, VK_LBUTTON,
+                SendInput, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_SHIFT,
             },
             Shell::{DROPFILES, SHCreateStdEnumFmtEtc},
             WindowsAndMessaging::*,
@@ -1381,6 +1381,10 @@ fn helper_reply(reply: &HelperReply) -> Result<()> {
 }
 
 fn receiver_helper() -> Result<()> {
+    receiver_helper_with_data(file_data)
+}
+
+fn receiver_helper_with_data(make_data: impl FnOnce(&Path) -> Result<IDataObject>) -> Result<()> {
     let mut input = BufReader::new(std::io::stdin());
     let bootstrap: Bootstrap = read_frame(&mut input, FRAME_LIMIT)?;
     ensure!(
@@ -1487,7 +1491,7 @@ fn receiver_helper() -> Result<()> {
         OleInitialize(None)?;
     }
     let _ole = OleGuard;
-    let data = file_data(&bootstrap.path)?;
+    let data = make_data(&bootstrap.path)?;
     helper_reply(&HelperReply::Prepared)?;
     MODAL.with(|slot| *slot.borrow_mut() = Some(shared.clone()));
     let timer = unsafe { SetTimer(None, 0, 25, Some(drag_timer)) };
@@ -1924,11 +1928,11 @@ unsafe extern "system" fn drag_timer(_: HWND, _: u32, _: usize, _: u32) {
             shared
                 .remote
                 .as_ref()
-                .filter(|remote| remote.started)
+                .filter(|remote| remote.started && remote.authorized)
                 .map(|remote| remote.decision(Instant::now(), false, shared.shutdown))
         })
     });
-    if decision == Some(Decision::Drop) {
+    if matches!(decision, Some(Decision::Continue | Decision::Drop)) {
         unsafe {
             let capture = windows::Win32::UI::Input::KeyboardAndMouse::GetCapture();
             let mut point = Default::default();
@@ -1937,13 +1941,25 @@ unsafe extern "system" fn drag_timer(_: HWND, _: u32, _: usize, _: u32) {
                 && windows::Win32::Graphics::Gdi::ScreenToClient(capture, &mut point).as_bool()
             {
                 let position = ((point.y as u32 & 0xffff) << 16) | (point.x as u32 & 0xffff);
-                // Replay the authenticated physical release to ONLY our OLE
-                // capture HWND, at its current position. This never calls
-                // SendInput or changes the desktop's button/cursor state.
+                // A background OLE helper does not reliably receive the mouse
+                // messages that update its drop target. Sample the real cursor
+                // and post only to this thread's OLE capture window, converting
+                // to that window's client coordinates (including DPI mapping).
+                // Only an authenticated physical release selects button-up;
+                // otherwise retain the authorized source's held left button.
+                // These messages never change global cursor or button state.
+                let released = decision == Some(Decision::Drop);
+                let mut keys = if released { 0 } else { MK_LBUTTON.0 };
+                if GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 {
+                    keys |= MK_SHIFT.0;
+                }
+                if GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 {
+                    keys |= MK_CONTROL.0;
+                }
                 let _ = PostMessageW(
                     Some(capture),
-                    WM_LBUTTONUP,
-                    WPARAM(0),
+                    if released { WM_LBUTTONUP } else { WM_MOUSEMOVE },
+                    WPARAM(keys as usize),
                     LPARAM(position as isize),
                 );
             }
@@ -1961,6 +1977,10 @@ unsafe extern "system" fn drag_timer(_: HWND, _: u32, _: usize, _: u32) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "shell_drag_target_fixture.rs"]
+mod target_fixture;
 
 #[cfg(test)]
 mod tests {
