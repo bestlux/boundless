@@ -66,3 +66,28 @@ chosen Explorer destination receives the original name and contents, and confirm
 the successful drag adds no permanent receive-folder copy. Repeat the drag into
 another empty folder. A collision at the chosen destination follows Explorer's
 normal behavior.
+
+## Private 5.2.3 package
+
+The package uses implementation revision
+`de2ae9e8b0aa8eabf171270e9cdfe1fb1b199bb6` and package revision
+`9ffccd79fd9531dc344a8925f71d827a4c59c8b2`. Its separate checkout differs only
+in 22 version/changelog metadata files. The locked optimized build, MSI build,
+release consistency checks, ZIP contents validation and read-only MSI consent
+cleanup metadata checks passed. The package has not been published.
+
+| Asset | SHA-256 |
+| --- | --- |
+| `Boundless-5.2.3-windows-x64.zip` | `00346578547dc60128f061d8a5b5a1d0ada54d57d6e350b879bdd5b314a4ce7f` |
+| `Boundless-5.2.3-windows-x64.msi` | `8c6c28e5dbaf025a25179f4600a593c3a15ae7f71aeb572f6c09371b062b8ba4` |
+| `Boundless-5.2.3-windows-x64-install.ps1` | `60115b1ba670b5a2ac2f26306568184f338e40c6bb32df904ccc55a55b6864fe` |
+
+Assets, binary hashes and provenance are in
+`artifacts/local-packages/5.2.3-drag-staging/`. On PC B, extract the ZIP and run
+`Install.cmd`, then perform the physical acceptance above with both PCs on 5.2.3.
+
+The actual optimized package tray passed `native-drag-startup-smoke.ps1`,
+acknowledging Prepared and Started in 293 ms before explicit cancellation. This
+check never authorized a drop or injected input. Its SHA-256 is
+`d4e950a40bdd1e60eeb5dba17f6dbeb85836697ad67cd0c5358bf70231cac194`;
+the report is `artifacts/drag-staging/native-release-startup-5.2.3.json`.
