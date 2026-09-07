@@ -145,6 +145,10 @@ pub enum ShellDragEvent {
     RemoteFinished {
         id: String,
         outcome: RemoteDragOutcome,
+        /// Native completion or rejection before startup was observed, and any
+        /// receiver helper has been reaped.
+        /// Forced termination cannot confirm that an external target finished reading.
+        completion_confirmed: bool,
     },
     Fault(String),
 }
@@ -1530,6 +1534,7 @@ fn receiver_helper_with_data(make_data: impl FnOnce(&Path) -> Result<IDataObject
         let remote = shared.remote.as_ref().context("lost helper drag")?;
         if remote.decision(Instant::now(), false, false) == Decision::Cancel {
             drop(shared);
+            drop(data);
             helper_reply(&HelperReply::Finished(RemoteDragOutcome::Cancelled))?;
             return Ok(());
         }
@@ -1573,6 +1578,9 @@ fn receiver_helper_with_data(make_data: impl FnOnce(&Path) -> Result<IDataObject
         let _ = KillTimer(None, timer);
     }
     MODAL.with(|slot| *slot.borrow_mut() = None);
+    // FileData does not offer IDataObjectAsyncCapability: normal shell extraction
+    // finishes before DoDragDrop returns. Release our file before reporting it.
+    drop(data);
     helper_reply(&HelperReply::Finished(outcome))?;
     Ok(())
 }
@@ -1587,6 +1595,8 @@ struct ReceiverProcess {
     ready: bool,
     startup: Instant,
     terminal: Option<Instant>,
+    completion_confirmed: bool,
+    reaped: bool,
 }
 
 impl ReceiverProcess {
@@ -1654,6 +1664,8 @@ impl ReceiverProcess {
             ready: false,
             startup: Instant::now(),
             terminal: None,
+            completion_confirmed: false,
+            reaped: false,
         })
     }
 
@@ -1682,7 +1694,10 @@ impl ReceiverProcess {
                         return Some(RemoteDragOutcome::Cancelled);
                     }
                 }
-                HelperReply::Finished(outcome) => return Some(outcome),
+                HelperReply::Finished(outcome) => {
+                    self.completion_confirmed = true;
+                    return Some(outcome);
+                }
             }
         }
         let now = Instant::now();
@@ -1725,20 +1740,45 @@ impl ReceiverProcess {
             Ok(None) => None,
         }
     }
-}
 
-impl Drop for ReceiverProcess {
-    fn drop(&mut self) {
+    fn finish(mut self, mut outcome: RemoteDragOutcome) -> ShellDragEvent {
+        let stopped = self.stop();
+        // Process exit can race the reader delivering an already-written final
+        // reply. stop() joins the reader, so drain it before classifying the exit.
+        for reply in self.replies.try_iter() {
+            if let HelperReply::Finished(finished) = reply {
+                outcome = finished;
+                self.completion_confirmed = true;
+            }
+        }
+        ShellDragEvent::RemoteFinished {
+            id: self.id.clone(),
+            outcome,
+            completion_confirmed: self.completion_confirmed && stopped,
+        }
+    }
+
+    fn stop(&mut self) -> bool {
+        if self.reaped {
+            return true;
+        }
         // Child stores an OS process handle, so a recycled PID cannot select a
         // different process. Killing this helper never targets a user's app.
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.reaped = self.child.wait().is_ok();
         // Closing our only sender releases a writer waiting for its next pulse.
         let (closed, _) = mpsc::sync_channel(1);
         self.control = closed;
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
+        self.reaped
+    }
+}
+
+impl Drop for ReceiverProcess {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -1859,6 +1899,7 @@ fn run(
                         state.borrow_mut().event(ShellDragEvent::RemoteFinished {
                             id,
                             outcome: RemoteDragOutcome::Failed("another drag is active".into()),
+                            completion_confirmed: true,
                         });
                         continue;
                     }
@@ -1885,6 +1926,7 @@ fn run(
                             state.borrow_mut().event(ShellDragEvent::RemoteFinished {
                                 id,
                                 outcome: RemoteDragOutcome::Failed(error.to_string()),
+                                completion_confirmed: true,
                             });
                         }
                     }
@@ -1916,12 +1958,11 @@ fn run(
         if let Some(process) = receiver.as_mut()
             && let Some(outcome) = process.poll(&shared, &state)
         {
-            let id = process.id.clone();
-            receiver = None;
+            // Confirmation is published only after the exact helper has stopped,
+            // so its pinned source handle cannot race the daemon's stage cleanup.
+            let event = receiver.take().unwrap().finish(outcome);
             lock(&shared).remote = None;
-            state
-                .borrow_mut()
-                .event(ShellDragEvent::RemoteFinished { id, outcome });
+            state.borrow_mut().event(event);
             for edge in &edges {
                 unsafe {
                     let _ = ShowWindow(edge.hwnd, SW_SHOWNOACTIVATE);
@@ -2055,7 +2096,13 @@ mod tests {
             source_waiting: Arc::new(AtomicBool::new(false)),
             shared: Arc::new(Mutex::new(Shared::default())),
         }));
-        for mode in ["lease", "eof", "shutdown"] {
+        for mode in [
+            "cancel_before_start",
+            "crash_before_start",
+            "lease",
+            "eof",
+            "shutdown",
+        ] {
             let id = uuid::Uuid::new_v4().to_string();
             let mut command = std::process::Command::new(&program);
             command.arg(SHELL_DRAG_HELPER_FLAG);
@@ -2087,7 +2134,11 @@ mod tests {
                 );
                 thread::sleep(Duration::from_millis(20));
             }
-            {
+            assert!(
+                OpenOptions::new().write(true).open(&path).is_err(),
+                "{mode}: prepared helper must pin its source file"
+            );
+            if !matches!(mode, "cancel_before_start" | "crash_before_start") {
                 let mut shared = lock(&shared);
                 let remote = shared.remote.as_mut().unwrap();
                 remote.authorized = true;
@@ -2095,10 +2146,26 @@ mod tests {
             }
             assert!(child.poll(&shared, &state).is_none());
             let before = Instant::now();
-            if mode == "lease" {
+            let mut outcome = RemoteDragOutcome::Cancelled;
+            if mode == "cancel_before_start" {
+                lock(&shared).remote.as_mut().unwrap().cancelled = true;
                 loop {
-                    if let Some(outcome) = child.poll(&shared, &state) {
-                        assert_eq!(outcome, RemoteDragOutcome::Cancelled);
+                    if let Some(finished) = child.poll(&shared, &state) {
+                        outcome = finished;
+                        break;
+                    }
+                    assert!(before.elapsed() < Duration::from_secs(2));
+                    thread::sleep(Duration::from_millis(20));
+                }
+            } else if mode == "crash_before_start" {
+                child.child.kill().unwrap();
+                child.child.wait().unwrap();
+                outcome = child.poll(&shared, &state).unwrap();
+            } else if mode == "lease" {
+                loop {
+                    if let Some(finished) = child.poll(&shared, &state) {
+                        assert_eq!(finished, RemoteDragOutcome::Cancelled);
+                        outcome = finished;
                         break;
                     }
                     assert!(
@@ -2121,7 +2188,31 @@ mod tests {
                     thread::sleep(Duration::from_millis(20));
                 }
             }
-            drop(child);
+            let event = child.finish(outcome);
+            let ShellDragEvent::RemoteFinished {
+                completion_confirmed,
+                outcome,
+                ..
+            } = event
+            else {
+                panic!("receiver must emit its terminal event");
+            };
+            assert_eq!(outcome, RemoteDragOutcome::Cancelled);
+            if mode == "cancel_before_start" {
+                assert!(
+                    completion_confirmed,
+                    "normal cancellation must be confirmed"
+                );
+            } else if mode == "crash_before_start" {
+                assert!(
+                    !completion_confirmed,
+                    "process death is not native completion"
+                );
+            }
+            assert!(
+                OpenOptions::new().write(true).open(&path).is_ok(),
+                "{mode}: completion must release the helper's source handle"
+            );
             assert!(
                 before.elapsed() < Duration::from_secs(2),
                 "{mode}: exact child cleanup blocked"

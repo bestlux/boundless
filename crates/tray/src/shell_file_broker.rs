@@ -147,13 +147,18 @@ fn collect_shell_drag_events(
             Native::SourceCancelled { id, reason: _ } => ShellDragEvent::Cancelled { id },
             Native::RemotePrepared { id } => ShellDragEvent::RemotePrepared { id },
             Native::RemoteStarted { id } => ShellDragEvent::RemoteStarted { id },
-            Native::RemoteFinished { id, outcome } => {
+            Native::RemoteFinished {
+                id,
+                outcome,
+                completion_confirmed,
+            } => {
                 if progress.prepared_remote.as_deref() == Some(&id) {
                     progress.prepared_remote = None;
                 }
                 ShellDragEvent::RemoteFinished {
                     id,
                     dropped: outcome == RemoteDragOutcome::Dropped,
+                    completion_confirmed,
                 }
             }
             Native::Fault(_) => {
@@ -219,7 +224,7 @@ fn apply_shell_drag_commands(
                 pending.push(ShellDragEvent::Cancelled { id: id.clone() });
             }
             set_shell_file_status(
-                "The file drag could not continue. The source file was kept; check Files for the receipt.",
+                "The file drag could not continue. The source file is unchanged; try dragging it again.",
             );
         }
     }

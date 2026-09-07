@@ -81,6 +81,10 @@ pub enum ShellDragEvent {
     RemoteFinished {
         id: String,
         dropped: bool,
+        /// Native completion was observed and the receiver helper has released its file.
+        /// A forced helper exit does not prove that an external drop target finished.
+        #[serde(default)]
+        completion_confirmed: bool,
     },
 }
 
@@ -92,4 +96,51 @@ pub enum ShellDragCommand {
     StartRemote { id: String },
     DropRemote { id: String },
     Cancel { id: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_remote_finish_does_not_authorize_staging_cleanup() {
+        let exchange: ShellFileExchange = serde_json::from_str(
+            r#"{"clipboard_sequence":0,"drag_events":[{"RemoteFinished":{"id":"drag","dropped":true}}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            exchange.drag_events.as_slice(),
+            [ShellDragEvent::RemoteFinished {
+                dropped: true,
+                completion_confirmed: false,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn remote_finish_preserves_completion_separately_from_drop_result() {
+        for dropped in [false, true] {
+            for completion_confirmed in [false, true] {
+                let exchange = ShellFileExchange {
+                    drag_events: vec![ShellDragEvent::RemoteFinished {
+                        id: "drag".into(),
+                        dropped,
+                        completion_confirmed,
+                    }],
+                    ..Default::default()
+                };
+                let restored: ShellFileExchange =
+                    serde_json::from_str(&serde_json::to_string(&exchange).unwrap()).unwrap();
+                assert!(matches!(
+                    restored.drag_events.as_slice(),
+                    [ShellDragEvent::RemoteFinished {
+                        dropped: restored_dropped,
+                        completion_confirmed: restored_confirmed,
+                        ..
+                    }] if *restored_dropped == dropped && *restored_confirmed == completion_confirmed
+                ));
+            }
+        }
+    }
 }
