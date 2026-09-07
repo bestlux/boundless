@@ -44,7 +44,7 @@ backends and therefore qualify protocol/state behavior only.
 
 ## Physical acceptance on the matching package
 
-The subsequent installed 5.2.0 reports and drag-startup correction are recorded in [native drag startup verification](drag-handoff-startup-2026-09-06.md). Image copy and file receipt were reported working, B was reported staying awake, and administrator control was enabled on both PCs. Held cross-PC drag stalled; transfer completion alone did not establish a native drop.
+The subsequent installed 5.2.0 reports and drag-startup correction are recorded in [native drag startup verification](drag-handoff-startup-2026-09-06.md). Image copy and file receipt were reported working, B was reported staying awake, and administrator control was enabled on both PCs. On 5.2.1, held pointer movement on B was confirmed, while dropping into an open Explorer folder still failed. The [native target follow-up](drag-target-2026-09-06.md) records its correction and private 5.2.2 qualification.
 
 Both PCs must run protocol 4.6 and matching tray/daemon components. For each row, record the tested package and source identity, direction, settings and observed outcome. Automated results cannot fill these rows.
 
@@ -55,7 +55,7 @@ Both PCs must run protocol 4.6 and matching tray/daemon components. For each row
 | Display | With both display timeouts exceeded, active use keeps the intended displays on; after configured inactivity or broker exit the request clears and normal timeout returns; record battery policy | B reported staying awake on 5.2.0; timed lifecycle matrix pending |
 | Administrator app control | Enable once through the explicit local setup choice, control a same-user administrator application, restart tray and Windows sign-in, then verify automatic availability and explicit disable | Enabled on both PCs on 5.2.0; restart/sign-in/revocation matrix pending |
 | Explorer copy/paste | Copy one local file, hand off to the selected peer, wait for receipt and paste in Explorer; check content, collision handling and source preservation | Photo receipt reported working after B enabled auto-accept; separate paste/collision checks pending |
-| Cross-PC drag | Drag one file from Explorer across the configured edge, hold through preparation, then release over the receiving Explorer/desktop/application; check a single copied result | 5.2.0 transfers the receipt but stalls held cursor; startup correction requires matching 5.2.1 retest |
+| Cross-PC drag | Drag one file from Explorer across the configured edge, hold through preparation, then release over the receiving Explorer/desktop/application; check a single copied result | 5.2.1 permits held pointer movement on B but misses the open Explorer destination; corrected native target fixture passes locally, matching 5.2.2 physical retest pending |
 | Drag cancellation | Release before readiness, press Escape, disconnect, pause input or restart the broker; verify no unexpected drop or held button and a usable next handoff | Not yet run |
 | Unsupported selections | Folder, multiple-file selection and network path produce a visible explanation without an unintended transfer | Not yet run |
 | Input conflicts | Running standalone/PowerToys Mouse Without Borders shows the warning; stopping its interactive process clears it | Rendered fixture only |

@@ -1,6 +1,6 @@
 # Native drag startup verification — 2026-09-06
 
-Implementation `a340c4a` addresses a reproduced receiver startup wait. Native startup passes locally; holding a file across the physical A/B boundary and dropping onto B still needs verification with the new package.
+Implementation `a340c4a` addresses a reproduced receiver startup wait. Native startup passes locally. The user subsequently confirmed held pointer movement on B with 5.2.1, while dropping into B's open Explorer folder still failed. See the [native target follow-up](drag-target-2026-09-06.md) for that separate reproduction and correction.
 
 ## Installed 5.2.0 observations
 
