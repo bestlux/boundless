@@ -1263,6 +1263,34 @@ pub const SHELL_DRAG_HELPER_FLAG: &str = "--boundless-shell-drag-helper";
 pub const RECEIVER_WINDOW_CLASS: &str = "BoundlessShellDragReceiver";
 const FRAME_LIMIT: usize = 256 * 1024;
 
+// The helper bypasses normal tray initialization, including its DPI setup.
+// Keep OLE and cursor messages in physical coordinates on every monitor.
+// Restore only after all receiver windows and OLE state have been destroyed.
+struct ReceiverDpiContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
+
+impl ReceiverDpiContext {
+    fn enter() -> Result<Self> {
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        ensure!(
+            !previous.is_null(),
+            "could not set native drag receiver DPI awareness"
+        );
+        Ok(Self(previous))
+    }
+}
+
+impl Drop for ReceiverDpiContext {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(self.0);
+        }
+    }
+}
+
 struct ReceiverWindow(HWND);
 unsafe extern "system" fn receiver_window_proc(
     hwnd: HWND,
@@ -1486,6 +1514,7 @@ fn receiver_helper_with_data(make_data: impl FnOnce(&Path) -> Result<IDataObject
             }
         }
     });
+    let _dpi_context = ReceiverDpiContext::enter()?;
     let _role_window = ReceiverWindow::create()?;
     unsafe {
         OleInitialize(None)?;

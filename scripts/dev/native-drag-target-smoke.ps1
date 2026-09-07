@@ -41,6 +41,8 @@ using System.Windows.Forms;
 public sealed class BoundlessMarkerDropTarget : Form {
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point point);
+    [DllImport("user32.dll")] public static extern bool GetPhysicalCursorPos(out Point point);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
     public readonly List<string> Observations = new List<string>();
     public int EnterCount, OverCount, LeaveCount, DropCount;
     public bool MarkerReceived;
@@ -87,6 +89,10 @@ $point = [Drawing.Point]::new(0, 0)
 if (-not [BoundlessMarkerDropTarget]::GetCursorPos([ref]$point)) {
     throw 'The fixture requires the current input desktop.'
 }
+$physicalStart = [Drawing.Point]::new(0, 0)
+if (-not [BoundlessMarkerDropTarget]::GetPhysicalCursorPos([ref]$physicalStart)) {
+    throw 'The fixture could not read the physical pointer position.'
+}
 $formatId = [guid]::NewGuid().ToString()
 $target = [BoundlessMarkerDropTarget]::new('BoundlessNativeTargetFixture-' + $formatId)
 $startInfo = [Diagnostics.ProcessStartInfo]::new()
@@ -115,11 +121,17 @@ $milestones = [Collections.Generic.List[object]]::new()
 $watch = [Diagnostics.Stopwatch]::StartNew()
 $stderr = ''
 $exitCode = $null
+$targetStartBounds = $null
+$targetMonitorBounds = $null
+$targetDpi = $null
 try {
     $target.Bounds = [Drawing.Rectangle]::new($point.X - 150, $point.Y - 100, 300, 200)
     $originalLeft = $target.Left
     $target.Show()
     [Windows.Forms.Application]::DoEvents()
+    $targetStartBounds = $target.Bounds.ToString()
+    $targetMonitorBounds = [Windows.Forms.Screen]::FromPoint($point).Bounds.ToString()
+    $targetDpi = [BoundlessMarkerDropTarget]::GetDpiForWindow($target.Handle)
     if (-not $process.Start()) { throw 'Could not start the native fixture helper.' }
     $processStarted = $true
     $errors = $process.StandardError.ReadToEndAsync()
@@ -198,6 +210,8 @@ finally {
     $target.Close()
     $target.Dispose()
 }
+$physicalEnd = [Drawing.Point]::new(0, 0)
+$physicalEndAvailable = [BoundlessMarkerDropTarget]::GetPhysicalCursorPos([ref]$physicalEnd)
 $result = [ordered]@{
     helper = $program; sha256 = (Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash
     prepared = $prepared; started = $started; finished = $finished; dropped = $dropped
@@ -205,6 +219,10 @@ $result = [ordered]@{
     enter_count = $target.EnterCount; over_count = $target.OverCount
     leave_count = $target.LeaveCount; drop_count = $target.DropCount
     marker_received = $target.MarkerReceived; private_marker_only = $true
+    physical_pointer_start = @{ x = $physicalStart.X; y = $physicalStart.Y }
+    physical_pointer_end = @{ x = $physicalEnd.X; y = $physicalEnd.Y; available = $physicalEndAvailable }
+    target_start_bounds = $targetStartBounds; target_monitor_bounds = $targetMonitorBounds
+    target_window_dpi = $targetDpi
     input_injected = $false; elapsed_ms = $watch.ElapsedMilliseconds; exit_code = $exitCode
     milestones = @($milestones.ToArray()); target_events = @($target.Observations.ToArray())
     stderr = $stderr
