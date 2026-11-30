@@ -1133,7 +1133,9 @@ mod tests {
             applied_scan_codes: Vec::new(),
         };
 
-        let first_outcome = drain_pending_inject_frames(&state, &mut backend).await;
+        let start = Instant::now();
+        let first_outcome =
+            runtime::drain_pending_inject_frames_with_clock(&state, &mut backend, || start).await;
         assert!(
             !first_outcome.continue_immediately,
             "retry backoff should prevent an immediate follow-up drain"
@@ -1144,7 +1146,8 @@ mod tests {
             "later frames must wait behind a failed earlier frame"
         );
 
-        let early_retry_outcome = drain_pending_inject_frames(&state, &mut backend).await;
+        let early_retry_outcome =
+            runtime::drain_pending_inject_frames_with_clock(&state, &mut backend, || start).await;
         assert!(
             !early_retry_outcome.continue_immediately,
             "retry backoff should still block follow-up drains before the deadline"
@@ -1155,12 +1158,19 @@ mod tests {
             "later frames must also wait during pre-deadline retry drains"
         );
 
-        tokio::time::sleep(Duration::from_millis(
-            INPUT_INJECT_RETRY_BASE_BACKOFF_MS + 5,
-        ))
+        let due = start + Duration::from_millis(INPUT_INJECT_RETRY_BASE_BACKOFF_MS);
+        // Spend the quantum during the successful retry, with the last frame
+        // still outside the dequeued batch. Its sequence must stay last.
+        let clock = std::cell::Cell::new(due);
+        let yielded = runtime::drain_pending_inject_frames_with_clock(&state, &mut backend, || {
+            clock.replace(clock.get() + INPUT_INJECT_WORK_QUANTUM / 2)
+        })
         .await;
+        assert!(yielded.continue_immediately);
+        assert_eq!(backend.applied_scan_codes, [1]);
         while state.pending_inject_input_frame_count().await > 0 {
-            drain_pending_inject_frames(&state, &mut backend).await;
+            runtime::drain_pending_inject_frames_with_clock(&state, &mut backend, || clock.get())
+                .await;
         }
         assert_eq!(
             backend.applied_scan_codes,
@@ -1207,7 +1217,10 @@ mod tests {
         }
 
         let mut backend = CountingBackend { applied: 0 };
-        let first_outcome = drain_pending_inject_frames(&state, &mut backend).await;
+        // Isolate the frame cap from the independent elapsed-time budget.
+        let now = Instant::now();
+        let first_outcome =
+            runtime::drain_pending_inject_frames_with_clock(&state, &mut backend, || now).await;
         assert_eq!(
             backend.applied, INPUT_INJECT_MAX_FRAMES_PER_WAKE,
             "first wake should be bounded by inject frame budget"
@@ -1222,7 +1235,8 @@ mod tests {
             "ready backlog should request another immediate drain without waiting for a timer"
         );
 
-        let second_outcome = drain_pending_inject_frames(&state, &mut backend).await;
+        let second_outcome =
+            runtime::drain_pending_inject_frames_with_clock(&state, &mut backend, || now).await;
         assert_eq!(
             backend.applied, frame_count,
             "second wake should drain the remaining frames"

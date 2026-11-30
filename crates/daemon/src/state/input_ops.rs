@@ -471,59 +471,6 @@ impl AppState {
         queue.drain(..drain_count).collect()
     }
 
-    pub async fn requeue_pending_inject_input_frames_back(
-        &self,
-        frames: Vec<PendingInjectInputFrame>,
-    ) {
-        if frames.is_empty() {
-            return;
-        }
-
-        let mut queue = self.input.inject.pending_inject_frames.write().await;
-        for frame in frames {
-            if let Some((older_sequence, newer_sequence, merged_event_count)) =
-                try_coalesce_pending_inject_back(&mut queue, &frame)
-            {
-                self.record_input_queue_coalesced(
-                    "inject",
-                    "requeue",
-                    older_sequence,
-                    newer_sequence,
-                    merged_event_count,
-                );
-                continue;
-            }
-
-            if queue.len() >= MAX_PENDING_INJECT_INPUT_FRAMES {
-                let dropped = remove_oldest_coalescible_pending_inject_frame(&mut queue)
-                    .map(|frame| (frame, "evict_oldest_move"))
-                    .or_else(|| {
-                        queue
-                            .pop_front()
-                            .map(|frame| (frame, "evict_oldest_fallback"))
-                    });
-                if let Some((dropped, reason)) = dropped {
-                    self.record_input_queue_overflow_drop(
-                        "inject",
-                        &dropped.peer_id,
-                        dropped.sequence,
-                        reason,
-                    );
-                }
-            }
-            queue.push_back(frame);
-        }
-        let depth = queue.len();
-        let ready = pending_inject_head_ready(&queue, Instant::now());
-        drop(queue);
-        if let Some(depth) = self.observe_pending_inject_high_water(depth) {
-            self.record_input_queue_high_water("inject", "requeue", depth);
-        }
-        if ready {
-            self.notify_input_inject_wake("retry_requeue");
-        }
-    }
-
     pub async fn requeue_pending_inject_input_frames_front(
         &self,
         frames: Vec<PendingInjectInputFrame>,

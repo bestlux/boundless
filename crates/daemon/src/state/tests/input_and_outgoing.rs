@@ -1025,7 +1025,7 @@ async fn front_requeue_never_evicts_retained_mixed_frames_from_a_full_queue() {
             )
         })
         .collect();
-    state.requeue_pending_inject_input_frames_back(newer).await;
+    state.requeue_pending_inject_input_frames_front(newer).await;
 
     state
         .requeue_pending_inject_input_frames_front(vec![
