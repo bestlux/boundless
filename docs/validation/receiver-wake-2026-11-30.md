@@ -1,6 +1,8 @@
 # Windows receiver-wake prototype
 
-**Take the receiver-wake prototype to a two-PC test.** Across two optimized local runs, waking the tray when its service queued input reduced p95 receiver delay from 44.50 to 0.44 ms after idle and from 19.31 to 0.38 ms during motion bursts. The prototype used 3.37 times as many local input RPCs over this workload. Both effects warrant checking on the slower PC. [Original investigation](input-path-comparison-2026-11-30.md) · [Broker design](../architecture/user-session-input-broker.md)
+**5.2.4 is the two-PC daily-use baseline.** The maintainer installed the same private package on both Windows PCs and reported that cursor movement felt smooth and substantially faster than the previous build. The physical observation was qualitative. Comparative MWB timings, handoff and escape counts by direction, and endurance remain open.
+
+Across two optimized local runs, waking the tray when its service queued input reduced p95 receiver delay from 44.50 to 0.44 ms after idle and from 19.31 to 0.38 ms during motion bursts. The prototype used 3.37 times as many local input RPCs over this workload. [Original investigation](input-path-comparison-2026-11-30.md) · [Broker design](../architecture/user-session-input-broker.md)
 
 ## What ran
 

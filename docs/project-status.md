@@ -4,12 +4,12 @@ Current context for implementers and release reviewers. Use the [docs index](REA
 
 ## Release Baseline
 
-- Release history is recorded in [CHANGELOG.md](../CHANGELOG.md). The desktop workflow baseline is implementation `69c4fa9`, distributed privately as 5.1.1.
+- **5.2.4 is the Windows daily-use baseline.** Both PCs on the maintainer's desk ran the private receiver-wake package. The maintainer reported smooth cursor movement and a noticeable improvement over the prior build. Use this build for future comparisons. [Package and measurements](validation/receiver-wake-2026-11-30.md) · [Release history](../CHANGELOG.md)
 - Read the current candidate version from the workspace and Windows package manifests, and identify downloaded builds by their release tag and checksums. A source branch is not evidence of an installed version.
 - Boundless remains pre-release software. A published numeric release is not a qualified public Windows product or full Mouse Without Borders parity.
 - The desktop workflow work targets wire 4.6 and is incompatible with 4.5 and older peers; both PCs must use matching builds. This does not change historical release artifacts.
 - Configuration schema 7 moves historical default transport/pairing ports to TCP 16100/16200, with an exact backup before migrating supported old configs. Schema 6 already stopped persisting live connection/last-seen observations. Rollback requires the private pre-upgrade state and compatible old peers; see [migration guidance](user/migration.md).
-- No new publication, installed-app change, or physical two-PC validation is implied by this status update.
+- Comparative input-to-screen timings, directional handoff and emergency escape scores, and long-session reliability remain open. [Two-PC test card](validation/receiver-wake-two-pc.txt)
 
 ## Support Posture
 
@@ -33,7 +33,7 @@ The active [desktop workflow implementation](plans/2026-09-06-desktop-workflows.
 
 The Windows qualification ZIP includes the matching MSI, install helper, launcher, and checksums. Its helper archives recognized legacy per-user installs while preserving private state; moving from per-user mode to the service requires pairing again. See [installation guidance](user/quickstart.md).
 
-The [dated verification record](validation/windows-hardening-2026-09-04.md) identifies implementation `5fa97d8`, 773 passing workspace tests, the three review rounds, optimized local benchmarks and the built unsigned MSI. The candidate has not been installed or physically qualified. The remaining outcome and acceptance list lives in [the backlog](backlog.md), rather than a duplicated completion table here.
+The [September hardening record](validation/windows-hardening-2026-09-04.md) covers the earlier `5fa97d8` candidate, its 773 passing workspace tests, three review rounds, optimized local benchmarks and unsigned MSI. See [the backlog](backlog.md) for outstanding acceptance work.
 
 ## Canonical Release Flow
 
