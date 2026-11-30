@@ -225,32 +225,32 @@ $clipboardImageSummary = @($clipboardPacket.summary.scenario_summaries | Where-O
 if ($clipboardTextSummary.success_count -ne 60 -or $clipboardTextSummary.failure_count -ne 0) {
     throw "Clipboard lab text summary did not preserve expected success/failure counts."
 }
-if ($clipboardImageSummary.success_count -ne 60 -or $clipboardImageSummary.skipped_count -ne 20) {
+if ($clipboardImageSummary.success_count -ne 80 -or $clipboardImageSummary.failure_count -ne 0 -or $clipboardImageSummary.skipped_count -ne 20) {
     throw "Clipboard lab image summary did not preserve expected success/skipped counts."
 }
 if ($clipboardImageSummary.provisional_classifications.no_op -ne 20) {
-    throw "Clipboard lab image summary did not classify the 4K policy-bound rows as no-op."
+    throw "Clipboard lab image summary did not classify the over-limit PNG rows as no-op."
 }
 $clipboardObservations = @($clipboardPacket.observations)
 $textVariants = @("text-small", "text-medium", "text-large-policy-limit")
-$imageAcceptedVariants = @("image-screenshot-scale", "image-1080p", "image-near-limit")
-$allVariants = @($textVariants + $imageAcceptedVariants + @("image-4k-policy-bound"))
+$imageAcceptedVariants = @("image-screenshot-scale", "image-1080p", "image-4k", "image-near-limit")
+$allVariants = @($textVariants + $imageAcceptedVariants + @("image-encoded-over-limit"))
 Assert-PacketFieldSet -Observations $clipboardObservations -PropertyName "direction" -ExpectedValues @("A-to-B", "B-to-A") -Label "clipboard lab directions"
 Assert-PacketFieldSet -Observations $clipboardObservations -PropertyName "scenario_variant" -ExpectedValues $allVariants -Label "clipboard lab scenario variants"
-Assert-PacketFieldSet -Observations $clipboardObservations -PropertyName "payload_kind" -ExpectedValues @("text", "image-bmp") -Label "clipboard lab payload kinds"
+Assert-PacketFieldSet -Observations $clipboardObservations -PropertyName "payload_kind" -ExpectedValues @("text", "image-png") -Label "clipboard lab payload kinds"
 foreach ($variant in $textVariants) {
     Assert-PacketVariantRows -Observations $clipboardObservations -Variant $variant -ExpectedCount 20 -ExpectedPayloadKind "text" -ExpectedStatus "passed" -ExpectedClassification "acceptable" -ExpectedPolicy "accepted" | Out-Null
 }
 foreach ($variant in $imageAcceptedVariants) {
-    Assert-PacketVariantRows -Observations $clipboardObservations -Variant $variant -ExpectedCount 20 -ExpectedPayloadKind "image-bmp" -ExpectedStatus "passed" -ExpectedClassification "acceptable" -ExpectedPolicy "accepted" | Out-Null
+    Assert-PacketVariantRows -Observations $clipboardObservations -Variant $variant -ExpectedCount 20 -ExpectedPayloadKind "image-png" -ExpectedStatus "passed" -ExpectedClassification "acceptable" -ExpectedPolicy "accepted" | Out-Null
 }
-$policyBoundRows = Assert-PacketVariantRows -Observations $clipboardObservations -Variant "image-4k-policy-bound" -ExpectedCount 20 -ExpectedPayloadKind "image-bmp" -ExpectedStatus "skipped" -ExpectedClassification "no-op" -ExpectedPolicy "rejected-by-current-policy"
+$policyBoundRows = Assert-PacketVariantRows -Observations $clipboardObservations -Variant "image-encoded-over-limit" -ExpectedCount 20 -ExpectedPayloadKind "image-png" -ExpectedStatus "skipped" -ExpectedClassification "no-op" -ExpectedPolicy "rejected-by-current-policy"
 foreach ($row in $policyBoundRows) {
     if ([int64]$row.bytes -ne 0L) {
-        throw "image-4k-policy-bound rows must preserve bytes=0 for skipped policy-bound observations."
+        throw "image-encoded-over-limit rows must preserve bytes=0 for skipped policy-bound observations."
     }
     if ([int64]$row.payload_bytes -le [int64]$row.policy_limit_bytes) {
-        throw "image-4k-policy-bound rows must preserve payload_bytes greater than policy_limit_bytes."
+        throw "image-encoded-over-limit rows must preserve payload_bytes greater than policy_limit_bytes."
     }
 }
 
