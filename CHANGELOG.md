@@ -1,5 +1,9 @@
 # Changelog
 
+## [5.2.4] - Private receiver-wake test (2026-11-30)
+
+Packages receiver-wake prototype 562f91eab8a4ef96471995cf94c61592ade400c8 for a two-PC Windows comparison. The receiving tray wakes when peer input is queued. The regular input exchange still controls delivery, acknowledgments and recovery.
+
 ## [5.1.0](https://github.com/bestlux/boundless/compare/v5.0.16...v5.1.0) (2026-09-05)
 
 
