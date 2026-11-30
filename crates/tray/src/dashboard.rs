@@ -318,7 +318,7 @@ impl DashboardApp {
                 if self.input_conflict == Ok(true) {
                     egui::Frame::new()
                         .fill(ui.visuals().faint_bg_color)
-                        .stroke(egui::Stroke::new(1.0, ui.visuals().warn_fg_color))
+                        .stroke(egui::Stroke::new(1.0_f32, ui.visuals().warn_fg_color))
                         .inner_margin(10.0)
                         .corner_radius(6.0)
                         .show(ui, |ui| {

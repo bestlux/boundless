@@ -244,11 +244,10 @@ pub fn dib_v5_from_rgba(image: &RgbaImage) -> Result<Vec<u8>, ImageValidationErr
     }
     output[12..14].copy_from_slice(&1u16.to_le_bytes());
     output[14..16].copy_from_slice(&32u16.to_le_bytes());
-    for (destination, source) in output[124..]
-        .chunks_exact_mut(4)
-        .zip(image.as_raw().chunks_exact(4))
-    {
-        destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
+    let (bgra, _) = output[124..].as_chunks_mut::<4>();
+    let (rgba, _) = image.as_raw().as_chunks::<4>();
+    for (destination, &[r, g, b, a]) in bgra.iter_mut().zip(rgba) {
+        *destination = [b, g, r, a];
     }
     Ok(output)
 }
@@ -295,7 +294,7 @@ mod tests {
         let mut seed = 0x725a_4931u32;
         // Half a 4K screenshot is deterministic RGB noise, the other half is
         // a white document: a real PNG above 8 MiB without a checked-in image.
-        for pixel in source.as_mut()[..3840 * 1080 * 4].chunks_exact_mut(4) {
+        for pixel in source.as_mut()[..3840 * 1080 * 4].as_chunks_mut::<4>().0 {
             for channel in &mut pixel[..3] {
                 seed ^= seed << 13;
                 seed ^= seed >> 17;

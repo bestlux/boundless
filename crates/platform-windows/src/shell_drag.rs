@@ -1027,10 +1027,8 @@ fn parse_hdrop(bytes: &[u8]) -> Result<PathBuf> {
             && offset + 4 <= bytes.len(),
         "CF_HDROP must contain Unicode paths"
     );
-    let words: Vec<u16> = bytes[offset..]
-        .chunks_exact(2)
-        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
-        .collect();
+    let (pairs, _) = bytes[offset..].as_chunks::<2>();
+    let words: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
     let end = words
         .iter()
         .position(|word| *word == 0)
@@ -1094,11 +1092,9 @@ fn hdrop_bytes(path: &Path) -> Vec<u8> {
     unsafe {
         std::ptr::write_unaligned(bytes.as_mut_ptr().cast::<DROPFILES>(), header);
     }
-    for (chunk, word) in bytes[size_of::<DROPFILES>()..]
-        .chunks_exact_mut(2)
-        .zip(words)
-    {
-        chunk.copy_from_slice(&word.to_le_bytes());
+    let (pairs, _) = bytes[size_of::<DROPFILES>()..].as_chunks_mut::<2>();
+    for (pair, word) in pairs.iter_mut().zip(words) {
+        *pair = word.to_le_bytes();
     }
     bytes
 }

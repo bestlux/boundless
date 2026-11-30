@@ -62,10 +62,8 @@ fn parse_hdrop(bytes: &[u8]) -> FileSelection {
     {
         return FileSelection::Unsupported("unsupported_file_list");
     }
-    let units: Vec<u16> = bytes[offset..]
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
+    let (pairs, _) = bytes[offset..].as_chunks::<2>();
+    let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
     let Some(end) = units.iter().position(|unit| *unit == 0) else {
         return FileSelection::Unsupported("invalid_file_list");
     };

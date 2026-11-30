@@ -88,7 +88,7 @@ fn main() -> anyhow::Result<()> {
     dib[8..12].copy_from_slice(&height.to_le_bytes());
     dib[12..14].copy_from_slice(&1u16.to_le_bytes());
     dib[14..16].copy_from_slice(&32u16.to_le_bytes());
-    for pixel in dib[40..].chunks_exact_mut(4) {
+    for pixel in dib[40..].as_chunks_mut::<4>().0 {
         pixel.copy_from_slice(&[37, 71, 141, 0]);
     }
     let png = images::png_from_native_dib(&dib)?;

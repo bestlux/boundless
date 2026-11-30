@@ -167,7 +167,7 @@ impl WindowsClipboardBackend {
                 dib.drain(40..124);
                 dib[0..4].copy_from_slice(&40u32.to_le_bytes());
                 dib[16..20].fill(0);
-                for pixel in dib[40..].chunks_exact_mut(4) {
+                for pixel in dib[40..].as_chunks_mut::<4>().0 {
                     let alpha = u32::from(pixel[3]);
                     for channel in &mut pixel[..3] {
                         *channel =
