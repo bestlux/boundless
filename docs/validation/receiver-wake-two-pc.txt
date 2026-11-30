@@ -1,0 +1,58 @@
+Boundless 5.2.4 vs. Mouse Without Borders | Two-PC test card
+
+Setup
+  On each Windows x64 PC, extract the same Boundless ZIP. From the intended
+  user's desktop, double-click Install.cmd and approve UAC. Wait for the
+  checks to finish. On each PC, open Support and confirm both Boundless and
+  the connected background runtime show 5.2.4. Home should show the other
+  PC connected. Pair via Add a PC if needed.
+
+  Match the physical layout in both apps. For Boundless, use Arrange PCs,
+  then enable Share keyboard and mouse and Switch at screen edge in Sharing.
+  For MWB, enable Easy Mouse and verify the shortcut for each PC's machine
+  slot. This desk's baseline is Microsoft Garage MWB 2.2.1.0327. Record the
+  edition and version on B too. Open a normal Notepad window on each desktop.
+
+  Run one sharing app at a time on both PCs. Pause Boundless on Home for the
+  MWB runs. Quit or disable MWB and resume Boundless for the Boundless runs.
+  Keep the same displays, refresh rates, mice, pointer settings and LAN.
+  Drive A to B from A's physical mouse and keyboard, MWB then Boundless.
+  Drive B to A from B's physical mouse and keyboard, Boundless then MWB.
+
+Run these three checks in each of the four runs
+
+1. Cursor lag. Cross onto the receiver and stay away from the edges. Let the
+   mouse rest for one second, then move it sharply sideways. Repeat 5 times.
+   Film the source mouse and receiving display together at 240 fps if
+   available. Count frames from first physical motion to first cursor motion.
+   Record median and worst (1 frame at 240 fps = 4.17 ms). Then sweep for
+   10 seconds and count visible freezes. Without a camera, record feel and
+   freezes only.
+
+2. Handoff. From the source, cross the middle of the shared edge and back
+   5 times. Count clean round trips. On each crossing, keep moving inward and
+   type a letter in Notepad. It should appear only on the intended PC. Record
+   a miss, bounce, wrong target or cursor that jumps to the edge then stalls.
+
+3. Emergency escape. While controlling the receiver, use the source keyboard.
+   In Boundless, tap and release Ctrl twice quickly. In MWB, use the source
+   PC's configured machine-slot shortcut (e.g. Ctrl+Alt+F1 if A is slot 1
+   and function keys are enabled). Move inward and type a lowercase x. Both
+   should land only on the source. Wait one second, then cross again.
+   Repeat 3 times, once while holding the left button over harmless text.
+   Release it after escaping. Check both PCs for stuck selection or modifiers
+   and count first-attempt successes. If escape fails, mark the failure,
+   use the affected PC's own controls to pause Boundless or exit MWB, then
+   resume before the next trial.
+
+Score each run
+
+App and direction   Lag median / worst    Freezes / 10s   Handoff /5   Escape /3
+MWB      A to B     __________________    _____________   __________   _________
+Boundless A to B    __________________    _____________   __________   _________
+Boundless B to A    __________________    _____________   __________   _________
+MWB      B to A     __________________    _____________   __________   _________
+
+Compare each direction separately. Repeat close timings within one camera
+frame. A wrong-target key, stuck button or failed escape deserves its own
+note even when Boundless feels faster.

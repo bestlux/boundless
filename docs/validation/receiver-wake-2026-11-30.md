@@ -45,3 +45,7 @@ cargo test --locked --release -p boundless-tray --bin boundlesstray receiver_wak
 ```
 
 These runs used Windows build 26300, Rust 1.100.0 and release test executable SHA-256 `b41bca5a45261cc46f04732e4ddb62e36a5128d915166b7e4d2edc5a248213fc`. The raw reports are local artifacts under `artifacts/performance/receiver-wake-2026-11-30/`. The two-PC test should compare input-to-screen timing against Mouse Without Borders, exercise handoff and emergency escape in both directions, and measure CPU for the actual tray and service.
+
+## Two-PC test package
+
+The private Windows x64 package uses version **5.2.4** so it upgrades the earlier private 5.2.3 installation. Implementation commit `562f91e` and packaging commit `1deca82` differ only in changelog and version metadata. The installer ZIP is in `artifacts/local-packages/5.2.4-receiver-wake/`. Its SHA-256 is `ce9b3e8f5bf7fa9573fcb0f02f2e44183800af84cc4a0850e9ba6a01cfd1a175`. Extract the same ZIP on both PCs and run `Install.cmd` from the intended user's desktop. [Two-PC comparison card](receiver-wake-two-pc.txt)
