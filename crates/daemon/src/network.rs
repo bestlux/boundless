@@ -95,6 +95,7 @@ struct InboundTransfer {
     temp_path: std::path::PathBuf,
     temp_file: tokio::fs::File,
     user_io: platform_windows::user_io::UserIoLease,
+    drag_staging: Option<platform_windows::user_io::OwnedDragStaging>,
 }
 
 pub fn start(state: AppState, listeners: Vec<TcpListener>) {
@@ -966,6 +967,27 @@ mod tests {
         out
     }
 
+    fn synthetic_png_payload(size_bytes: usize, marker: u8) -> Vec<u8> {
+        let mut bmp = minimal_bmp_payload();
+        bmp[54] = marker;
+        let png = core_clipboard::images::png_from_native_bmp(&bmp).expect("synthetic PNG");
+        assert!(size_bytes >= png.len() + 12);
+        // A valid private ancillary chunk makes the encoded transport size
+        // exact without relying on compressibility or retaining a fixture.
+        let padding_length = size_bytes - png.len() - 12;
+        let mut output = Vec::with_capacity(size_bytes);
+        output.extend_from_slice(&png[..33]);
+        output.extend_from_slice(&(padding_length as u32).to_be_bytes());
+        let crc_start = output.len();
+        output.extend_from_slice(b"bpAd");
+        output.resize(output.len() + padding_length, 0);
+        let crc = crc32fast::hash(&output[crc_start..]);
+        output.extend_from_slice(&crc.to_be_bytes());
+        output.extend_from_slice(&png[33..]);
+        assert_eq!(output.len(), size_bytes);
+        output
+    }
+
     async fn flush_profile_clipboard_image<W>(state: &AppState, peer_id: &str, writer: &mut W)
     where
         W: AsyncWrite + Unpin,
@@ -1030,7 +1052,7 @@ mod tests {
             "direct-outbound" => {
                 let (state, peer_id, root) = state_with_peer_for_queue_test().await;
                 state
-                    .queue_clipboard_image(&peer_id, synthetic_bmp_payload(size_bytes))
+                    .queue_clipboard_image(&peer_id, synthetic_png_payload(size_bytes, 0x7f))
                     .await
                     .expect("queue direct clipboard image");
                 let mut writer = tokio::io::sink();
@@ -1048,8 +1070,8 @@ mod tests {
                     .await
                     .expect("connect peer for local clipboard replay");
                 let queued = state
-                    .queue_local_clipboard_image_for_connected_peers(synthetic_bmp_payload(
-                        size_bytes,
+                    .queue_local_clipboard_image_for_connected_peers(synthetic_png_payload(
+                        size_bytes, 0x7f,
                     ))
                     .await
                     .expect("queue local clipboard image");
@@ -1064,7 +1086,7 @@ mod tests {
             }
             "inbound-chunked" => {
                 let (state, peer_id, root) = state_with_peer_for_queue_test().await;
-                let image = synthetic_bmp_payload(size_bytes);
+                let image = synthetic_png_payload(size_bytes, 0x7f);
                 let hash_hex = clipboard_image_hash_hex(&image);
                 let mut inbound_transfers = HashMap::new();
                 handle_clipboard_image_start(
@@ -1457,7 +1479,7 @@ mod tests {
         );
         assert!(state.transport_events().await.iter().any(|event| {
             event.kind == "clipboard_image_superseded"
-                && event.detail == "payload_type=bmp disposition=superseded reason=clipboard_text"
+                && event.detail == "payload_type=image disposition=superseded reason=clipboard_text"
         }));
 
         let mut inline_image = minimal_bmp_payload();
@@ -1504,8 +1526,85 @@ mod tests {
         assert!(state.transport_events().await.iter().any(|event| {
             event.kind == "clipboard_image_superseded"
                 && event.detail
-                    == "payload_type=bmp disposition=superseded reason=clipboard_image_inline"
+                    == "payload_type=image disposition=superseded reason=clipboard_image_inline"
         }));
+
+        // A newer Explorer file intent also retires image bytes already in
+        // flight, even if receive policy subsequently declines that file.
+        let old_image_id = "file-retired-image".to_string();
+        remote
+            .send_frame(WireMessage::ClipboardImageStart {
+                machine_id: peer_id.clone(),
+                transfer_id: old_image_id.clone(),
+                total_bytes: image_one.len() as u64,
+                hash_hex: clipboard_image_hash_hex(&image_one),
+            })
+            .await;
+        remote.read_until("image before file intent", |frame| matches!(frame,
+            WireMessage::ClipboardImageChunkCredit { transfer_id, .. } if transfer_id == &old_image_id)).await;
+        let file_id = uuid::Uuid::new_v4().to_string();
+        remote
+            .send_frame(WireMessage::ShellFileStart {
+                machine_id: peer_id.clone(),
+                transfer_id: file_id.clone(),
+                file_name: "synthetic.txt".into(),
+                total_bytes: 1,
+                drag: false,
+            })
+            .await;
+        remote
+            .read_until("file intent processed", |frame| {
+                matches!(frame,
+            WireMessage::FileTransferRejected { transfer_id, .. } if transfer_id == &file_id)
+            })
+            .await;
+        for data in image_one.chunks(8 * 1024) {
+            remote
+                .send_frame(WireMessage::ClipboardImageChunk {
+                    transfer_id: old_image_id.clone(),
+                    data: data.to_vec(),
+                })
+                .await;
+        }
+        remote
+            .send_frame(WireMessage::ClipboardImageEnd {
+                transfer_id: old_image_id,
+            })
+            .await;
+        remote
+            .send_frame(WireMessage::ClipboardText {
+                machine_id: peer_id.clone(),
+                text: "after-file".into(),
+            })
+            .await;
+        let barrier = "after-file-barrier".to_string();
+        remote
+            .send_frame(WireMessage::ClipboardImageStart {
+                machine_id: peer_id.clone(),
+                transfer_id: barrier.clone(),
+                total_bytes: 64,
+                hash_hex: "barrier-hash".into(),
+            })
+            .await;
+        remote
+            .read_until("late image end processed", |frame| {
+                matches!(frame,
+            WireMessage::ClipboardImageChunkCredit { transfer_id, .. } if transfer_id == &barrier)
+            })
+            .await;
+        assert!(
+            matches!(state.dequeue_remote_clipboard_payload().await.unwrap().payload,
+            ClipboardPayload::Text(ref value) if value == "after-file")
+        );
+        assert!(state.dequeue_remote_clipboard_payload().await.is_none());
+        assert!(
+            state
+                .transport_events()
+                .await
+                .iter()
+                .any(|event| event.kind == "clipboard_image_superseded"
+                    && event.detail.ends_with("reason=shell_file"))
+        );
 
         remote.disconnect().await;
         session
@@ -1636,9 +1735,8 @@ mod tests {
             state_with_ordered_peer_for_queue_test("a-machine", "b-machine");
         let (state_b, peer_a, root_b) =
             state_with_ordered_peer_for_queue_test("b-machine", "a-machine");
-        let image_a = synthetic_bmp_payload(128 * 1024);
-        let mut image_b = synthetic_bmp_payload(128 * 1024);
-        image_b[54] = 0x42;
+        let image_a = synthetic_png_payload(128 * 1024, 0x7f);
+        let image_b = synthetic_png_payload(128 * 1024, 0x42);
 
         state_a
             .queue_clipboard_image(&peer_b, image_a.clone())
@@ -2533,7 +2631,7 @@ mod tests {
             .requeue_outgoing_front(
                 &peer_id,
                 vec![OutboundPayload::ClipboardImage {
-                    image_bmp: image_bmp.clone(),
+                    image_bmp: image_bmp.clone().into(),
                 }],
             )
             .await;
@@ -2634,7 +2732,7 @@ mod tests {
     #[tokio::test]
     async fn rapid_direct_clipboard_supersession_completes_latest_and_unblocks_layout() {
         let (state, peer_id, root) = state_with_peer_for_queue_test().await;
-        let oldest_image = synthetic_bmp_payload(32 * 1024);
+        let oldest_image = synthetic_png_payload(32 * 1024, 0x7f);
         state
             .queue_clipboard_image(&peer_id, oldest_image.clone())
             .await
@@ -2683,8 +2781,7 @@ mod tests {
 
         let mut newest_image = Vec::new();
         for index in 0..(peer_transport::MAX_INBOUND_TRANSFERS_PER_PEER + 3) {
-            let mut image = synthetic_bmp_payload(32 * 1024 + index);
-            image[54] = index as u8;
+            let image = synthetic_png_payload(32 * 1024 + index, index as u8);
             newest_image = image.clone();
             state
                 .queue_clipboard_image(&peer_id, image)
@@ -2873,7 +2970,7 @@ mod tests {
             .requeue_outgoing_front(
                 &peer_id,
                 vec![OutboundPayload::ClipboardImage {
-                    image_bmp: vec![0u8; 300 * 1024],
+                    image_bmp: vec![0u8; 300 * 1024].into(),
                 }],
             )
             .await;
@@ -3754,7 +3851,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hello_handler_rejects_protocol_4_3_before_clipboard_flow_control() {
+    async fn hello_handler_rejects_protocol_4_5_before_desktop_workflows() {
         let (state, peer_id, root) = state_with_peer_for_queue_test().await;
         let mut remote_protocol = None;
         let mut outbound_transfer_flow = std::collections::HashMap::new();
@@ -3770,7 +3867,7 @@ mod tests {
             peer_id.clone(),
             ProtocolVersion {
                 major: 4,
-                minor: 3,
+                minor: 5,
                 patch: 0,
             },
             &mut remote_protocol,
@@ -3779,14 +3876,14 @@ mod tests {
             &mut frame_buffer,
         )
         .await
-        .expect("reject protocol 4.2 hello");
+        .expect("reject protocol 4.5 hello");
 
         assert!(matches!(handling, HelloHandling::TerminateSession));
         assert!(remote_protocol.is_none());
         assert!(matches!(
             decode_written_frames(&writer.bytes).as_slice(),
             [WireMessage::Error { message }]
-                if message.contains("remote=4.3.0") && message.contains(&format!("expected={PROTOCOL_CURRENT}"))
+                if message.contains("remote=4.5.0") && message.contains(&format!("expected={PROTOCOL_CURRENT}"))
         ));
 
         let _ = std::fs::remove_dir_all(root);
@@ -3919,7 +4016,8 @@ mod tests {
     #[tokio::test]
     async fn chunked_clipboard_image_transfer_reassembles_and_queues_remote_payload() {
         let (state, peer_id, root) = state_with_peer_for_queue_test().await;
-        let image = minimal_bmp_payload();
+        let image = core_clipboard::images::png_from_native_bmp(&minimal_bmp_payload())
+            .expect("synthetic PNG");
         let hash_hex = payload_hash_hex(&ClipboardPayload::Image(image.clone()));
         let mut inbound_transfers = HashMap::new();
         let split = image.len() / 2;
@@ -4011,7 +4109,7 @@ mod tests {
             .expect("hash mismatch should be recorded as clipboard metadata");
         assert_eq!(
             rejection.detail,
-            "payload_type=bmp disposition=rejected reason=hash_mismatch"
+            "payload_type=image disposition=rejected reason=hash_mismatch"
         );
         let rendered = format!("{events:?}");
         assert!(!rendered.contains(PEER_HASH_SENTINEL));
@@ -4204,6 +4302,7 @@ mod tests {
             "file-denied".to_string(),
             "payload.txt".to_string(),
             5,
+            false,
             &mut inbound_transfers,
             &mut writer,
             &mut frame_buffer,
@@ -4251,6 +4350,7 @@ mod tests {
             r"..\evil".to_string(),
             "payload.txt".to_string(),
             5,
+            false,
             &mut inbound_transfers,
             &mut writer,
             &mut frame_buffer,
@@ -4303,6 +4403,7 @@ mod tests {
             "file-flush-fails".to_string(),
             "payload.txt".to_string(),
             5,
+            false,
             &mut inbound_transfers,
             &mut writer,
             &mut frame_buffer,
@@ -4320,6 +4421,84 @@ mod tests {
             "failed initial credit flush must remove reserved inbound .part"
         );
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn inbound_drag_staging_preserves_names_and_leaves_receive_folder_untouched() {
+        let (state, peer_id, root) = state_with_peer_for_queue_test().await;
+        let receive_dir = root.join("received");
+        std::fs::create_dir_all(&receive_dir).unwrap();
+        std::fs::write(receive_dir.join("photo.png"), b"existing receipt").unwrap();
+        let mut config = state.file_transfer_config().await;
+        config.auto_accept_trusted_peers = true;
+        config.receive_dir = receive_dir.display().to_string();
+        state.update_file_transfer_config(config).await.unwrap();
+        let mut inbound = HashMap::new();
+        let mut writer = CaptureWriter::default();
+        let mut buffer = Vec::new();
+        for id in ["drag-one", "drag-two"] {
+            handle_file_start(
+                &state,
+                &peer_id,
+                Some(&peer_id),
+                peer_id.clone(),
+                id.into(),
+                "photo.png".into(),
+                3,
+                true,
+                &mut inbound,
+                &mut writer,
+                &mut buffer,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(inbound.len(), 2);
+        let mut first = inbound.remove("drag-one").unwrap();
+        let second = inbound.remove("drag-two").unwrap();
+        assert_ne!(first.final_path.parent(), second.final_path.parent());
+        for transfer in [&first, &second] {
+            assert_eq!(transfer.final_path.file_name().unwrap(), "photo.png");
+            assert!(transfer.final_path.starts_with(root.join("drag-staging")));
+            // The private directory keeps incomplete data out of receive-folder
+            // and broker publication; readiness does not need a path rename.
+            assert_eq!(transfer.final_path, transfer.temp_path);
+            assert!(transfer.temp_path.exists());
+        }
+        assert!(
+            state
+                .file_transfer_records()
+                .await
+                .iter()
+                .all(|record| record.final_path.is_none())
+        );
+        let directories = [
+            first.final_path.parent().unwrap().to_path_buf(),
+            second.final_path.parent().unwrap().to_path_buf(),
+        ];
+        first.temp_file.write_all(b"one").await.unwrap();
+        first.bytes_received = 3;
+        inbound.insert("drag-one".into(), first);
+        // A receipt can expire while bytes arrive. Completion must not leave a
+        // permanent receive-folder file or an orphaned unexposed stage.
+        handle_file_end(&state, "drag-one".into(), &mut inbound)
+            .await
+            .unwrap();
+        inbound::discard_inbound_transfer(second).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while directories.iter().any(|path| path.exists()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("completed and aborted private staging removed");
+        assert_eq!(
+            std::fs::read(receive_dir.join("photo.png")).unwrap(),
+            b"existing receipt"
+        );
+        assert_eq!(std::fs::read_dir(&receive_dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -4346,6 +4525,7 @@ mod tests {
             "file-accepted".to_string(),
             "payload.txt".to_string(),
             5,
+            false,
             &mut inbound_transfers,
             &mut writer,
             &mut frame_buffer,
@@ -4390,6 +4570,7 @@ mod tests {
             "active".to_string(),
             "file.txt".to_string(),
             3,
+            false,
             &mut inbound,
             &mut writer,
             &mut buffer,
@@ -4422,6 +4603,7 @@ mod tests {
             "new".to_string(),
             "new.txt".to_string(),
             3,
+            false,
             &mut inbound,
             &mut writer,
             &mut buffer,
@@ -4462,6 +4644,7 @@ mod tests {
             "file-credit".to_string(),
             "payload.txt".to_string(),
             6,
+            false,
             &mut inbound_transfers,
             &mut writer,
             &mut frame_buffer,

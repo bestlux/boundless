@@ -1,6 +1,6 @@
 [package]
 name = "boundless-daemon"
-version = "5.1.0"
+version = "5.2.4"
 edition.workspace = true
 license.workspace = true
 
@@ -42,6 +42,9 @@ adapter-ipc-grpc = { path = "../adapter-ipc-grpc" }
 ipc-api = { path = "../ipc-api" }
 peer-transport = { path = "../peer-transport" }
 platform-windows = { path = "../platform-windows" }
+
+[dev-dependencies]
+crc32fast = "1.5.0"
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4.1"

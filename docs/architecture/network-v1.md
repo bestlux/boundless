@@ -57,9 +57,39 @@ Related design notes:
 - Header and payload offsets survive cancellation. A reader future runs alongside the session reactor even while a branch awaits egress; its mailbox is bounded by 2 MiB of payloads and 256 frames, plus one frame being assembled. The reader shares the session lifetime rather than spawning a detached task.
 - Startup bulk is deterministic and bounded: the transport initiator sends at most one ordinary four-payload bulk batch, hands the turn to the acceptor with `StartupSyncComplete`, and waits for the return marker before normal bulk ticks drain the remainder.
 - Non-canonical protocol peers are rejected at handshake and guarded again in outbound send paths.
-- Protocol 4.5 retains physical keyboard identity and credited clipboard-image chunks, and adds consented diagnostic probe/reply messages. Exact-version handshakes reject older peers; both PCs need compatible builds. Configuration schema 7 migrates durable settings while excluding live connection observations. Transport defaults to TCP 16100 and nearby pairing to TCP 16200. Old schemas using former default 15100 migrate once, including manual peer endpoints; custom ports remain unchanged. Migration validates the config and creates a byte-exact `config.json.pre-v7.bak` before rewriting.
+- Protocol 4.6 retains physical keyboard identity, credited clipboard-image chunks and consented diagnostic probes. The desktop workflow implementation adds PNG image semantics and `ShellFileStart`, `ShellDragControl`, and `ShellFileReceiptResult`. Exact-version handshakes reject older peers, including 4.5; both PCs need compatible builds. Configuration schema 7 migrates known protocols through 4.5.0 while preserving durable settings and excluding live connection observations. Transport defaults to TCP 16100 and nearby pairing to TCP 16200. Old schemas using former default 15100 migrate once, including manual peer endpoints; custom ports remain unchanged. Migration validates the config and creates a byte-exact `config.json.pre-v7.bak` before rewriting, preserving an existing backup.
+- Clipboard images preserve bounded PNG or BMP bytes through the existing credit-controlled chunk transport. An individual encoded image is limited to 16 MiB, with separate decode/dimension limits. Outbound images share their allocation across peer/replay references. The aggregate inbound queue awaiting native clipboard application has a 32 MiB payload cap, plus one separately bounded broker-inflight image and a replay snapshot. Native clipboard application has its own broker acknowledgment and must not be inferred from receipt of image chunks.
 
 ## Authenticated session ownership
+
+Desktop file coordination is owned by `state/shell_file_ops.rs` and
+`state/shell_drag_ops.rs`. The authenticated session dispatches shell intent and
+control messages; file bytes still use the existing file credit, selected-user
+I/O and content-validation pipeline. Clipboard and ordinary file transfers keep
+the receipt-folder policy. Drag transfers instead reserve a unique directory in
+the selected user's LocalAppData/Boundless/drag-staging, retaining the original
+sanitized basename independently of receive-folder name collisions. A peer- and
+transfer-bound receipt result distinguishes clipboard publication from transfer
+completion. Local file paths stay on the authenticated local broker interface.
+
+The tray owns Windows clipboard/OLE access. The native source handoff gate
+requires the retained drag identity and continuous physical left-button hold.
+Receiver readiness precedes source OLE cancellation and input handoff; only a
+subsequent physical source release authorizes the receiving OLE drop. The
+receiver runs in a bounded child process so a blocked OLE callback can be
+cancelled by ending that exact child. Broker loss, stale leases and cancellation
+revoke drag authority independently of successful file receipt.
+
+The daemon owns each drag's temporary file from reservation through native
+completion. A genuine return from the synchronous Windows OLE drop, followed
+by closing the helper, permits cleanup of that exact owned file. Cancelled
+receipts retain bounded ownership while waiting for this acknowledgment. A
+forced helper termination or lost broker does not prove the target finished
+reading: unconfirmed staging is retained in the hidden staging directory, with
+no age-based deletion in this implementation. Cleanup impersonates the original
+selected user and validates file identity; it never recursively deletes a
+directory or deletes an unrelated replacement. Temporary paths are not exposed
+as permanent Files receipts. Existing files in Downloads/Boundless are untouched.
 
 - A trusted peer may reach the daemon through either a locally initiated outbound connection or a reverse-initiated inbound connection. A nonpreferred direction is accepted when it is the only authenticated route, preserving one-sided LAN reachability.
 - When both physical directions race, both peers derive the same preferred connection: the lexicographically smaller machine id initiates it. The preferred authenticated session replaces and cancels an already claimed nonpreferred session; later nonpreferred duplicates cannot displace it.
@@ -76,7 +106,7 @@ Related design notes:
 - At most 16 address candidates race for one peer, with 75 ms staggering and a configured-address slot preserved. TCP connection is limited to four seconds; TLS to five seconds; the entire outgoing establishment future to eight seconds.
 - Both listener families share a 32-session admission budget. Incoming TLS expires after five seconds. Scoped task sets own accepted sessions, outbound workers and racing candidates. Registration guards clean up early errors and cancellation, including cancellation before a child first polls.
 - Runtime peer `connected` and `last_seen` observations are excluded from config since schema 6. Older schemas migrate while preserving durable identity, layout and features, with schema 7's old-default endpoint migration above. Peer transitions do not write settings or wait for disk IO. Repeated disconnected observations retain idempotent safety cleanup but do not repeat lifecycle notifications unless input capture or ownership is actually released. Settings saves preserve concurrent in-memory peer observations when publishing their new snapshot.
-- Downgrading across the schema/protocol boundary requires a pre-upgrade configuration backup or a compatible newer build. The migration does not create or claim a backup, and old runtime connectivity must never be restored as authority.
+- Downgrading across the schema/protocol boundary requires a compatible pre-upgrade configuration and identity/trust backup or a compatible newer build. The automatic config backup preserves the first migration point; take a private current-state backup before an installed upgrade if that older point no longer represents the desired rollback state. Old runtime connectivity must never be restored as authority.
 
 The opt-in `network::tests::transport_safety_benchmark` emits machine-readable synthetic measurements for worker retry cadence under unrelated wake traffic and healthy-peer input egress while another peer's bulk writer is stalled. It asserts its budgets and does not open an installed runtime, generate physical input, or claim a hardware latency measurement.
 

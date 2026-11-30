@@ -194,7 +194,7 @@ impl DashboardApp {
         self.input_pause_requested = true;
         self.input_change_pending = true;
         self.task_runner()
-            .set_input_sharing(self.tx.clone(), self.ctx.endpoint.clone(), false);
+            .set_input_sharing(self.tx.clone(), self.ctx.endpoint.clone(), false, None);
     }
 
     pub(super) fn resume_input(&mut self) {
@@ -207,7 +207,8 @@ impl DashboardApp {
         self.input_pause_requested = true;
         self.input_change_pending = true;
         self.task_runner()
-            .set_input_sharing(self.tx.clone(), self.ctx.endpoint.clone(), true);
+            .set_input_sharing(self.tx.clone(), self.ctx.endpoint.clone(), true,
+                self._input_broker_supervisor.as_ref().map(InputBrokerSupervisor::pause_control));
     }
 
     fn render_forget_confirmation(&mut self, ctx: &egui::Context) {

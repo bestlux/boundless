@@ -157,6 +157,25 @@ $InstallerPath = (Resolve-Path -LiteralPath $InstallerPath).Path
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $database = $installer.OpenDatabase($InstallerPath, 0)
 
+Set-MsiSingleRow -Database $database -Sql 'SELECT `Component_`, `Root`, `Key`, `InstallMode`, `Condition` FROM `Wix4RemoveRegistryKeyEx` WHERE `RemoveRegistryKeyEx` = ''RemoveAdministratorInputConsent''' -ColumnCount 5 -Label 'administrator input registry removal' -VariableName 'adminConsentRow'
+Assert-Equals -Actual $adminConsentRow[0] -Expected 'BoundlessInputInjectorPayloadComponent' -Label 'AdminConsent.Component'
+Assert-Equals -Actual $adminConsentRow[1] -Expected '2' -Label 'AdminConsent.HKLM'
+Assert-Equals -Actual $adminConsentRow[2] -Expected 'SOFTWARE\Boundless\AdministratorInput' -Label 'AdminConsent.Key'
+Assert-Equals -Actual $adminConsentRow[3] -Expected '2' -Label 'AdminConsent.UninstallMode'
+Assert-Equals -Actual $adminConsentRow[4] -Expected 'REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE' -Label 'AdminConsent.UninstallOnlyCondition'
+Set-MsiSingleRow -Database $database -Sql "SELECT Action, Type, Source FROM CustomAction WHERE Target = 'WixRemoveRegistryKeysEx'" -ColumnCount 3 -Label 'checked WiX registry scheduler' -VariableName 'adminConsentAction'
+Assert-Equals -Actual $adminConsentAction[0] -Expected 'ScheduleAdministratorInputConsentRemoval' -Label 'AdminConsent.Scheduler'
+Assert-Equals -Actual $adminConsentAction[1] -Expected '1' -Label 'AdminConsent.CheckedImmediateDll'
+Assert-Equals -Actual $adminConsentAction[2] -Expected 'Wix4UtilCA_X64' -Label 'AdminConsent.SchedulerSource'
+Set-MsiSingleRow -Database $database -Sql "SELECT Condition, Sequence FROM InstallExecuteSequence WHERE Action = 'ScheduleAdministratorInputConsentRemoval'" -ColumnCount 2 -Label 'registry scheduler sequence' -VariableName 'adminConsentSequence'
+Assert-Equals -Actual $adminConsentSequence[0] -Expected '' -Label 'AdminConsent.SchedulerCondition'
+Set-MsiSingleRow -Database $database -Sql "SELECT Sequence FROM InstallExecuteSequence WHERE Action = 'RemoveRegistryValues'" -ColumnCount 1 -Label 'RemoveRegistryValues sequence' -VariableName 'adminRegistrySequence'
+Set-MsiSingleRow -Database $database -Sql "SELECT Sequence FROM InstallExecuteSequence WHERE Action = 'StopServices'" -ColumnCount 1 -Label 'StopServices sequence' -VariableName 'adminStopServicesSequence'
+if ([int]$adminConsentSequence[1] -ge [int]$adminRegistrySequence[0] -or
+    [int]$adminConsentSequence[1] -le [int]$adminStopServicesSequence[0]) {
+    throw 'Administrator input registry removal must be scheduled after service stop and before RemoveRegistryValues.'
+}
+
 Set-MsiSingleRow -Database $database -Sql "SELECT Property, Value FROM Property WHERE Property = 'SecureCustomProperties'" -ColumnCount 2 -Label "SecureCustomProperties" -VariableName "secureRow"
 $secureCustomProperties = [string]@($secureRow)[1]
 if (($secureCustomProperties -split ';') -notcontains "BOUNDLESS_ALLOWED_USER_SID") {
@@ -207,7 +226,10 @@ if ($file[0] -notmatch '(^|[|])boundless-service\.exe$') {
 }
 Assert-Equals -Actual $file[1] -Expected "BoundlessServicePayloadComponent" -Label "File.Component_"
 
-Set-MsiSingleRow -Database $database -Sql "SELECT Directory_, KeyPath FROM Component WHERE Component = 'BoundlessInputInjectorPayloadComponent'" -ColumnCount 2 -Label "input injector Component" -VariableName "inputInjectorComponent"
+Set-MsiSingleRow -Database $database -Sql "SELECT Directory_, KeyPath, Attributes FROM Component WHERE Component = 'BoundlessInputInjectorPayloadComponent'" -ColumnCount 3 -Label "input injector Component" -VariableName "inputInjectorComponent"
+if (([int]$inputInjectorComponent[2] -band 256) -eq 0) {
+    throw 'Administrator input consent removal requires the 64-bit registry view of the input injector component.'
+}
 Assert-Equals -Actual $inputInjectorComponent[0] -Expected "INSTALLDIR" -Label "InputInjector.Component.Directory_"
 Assert-Equals -Actual $inputInjectorComponent[1] -Expected "InputInjectorBinaryFile" -Label "InputInjector.Component.KeyPath"
 
@@ -272,6 +294,10 @@ $summary = [ordered]@{
     input_injector_binary_file = $inputInjectorFile[0]
     input_injector_close_target = $inputInjectorClose[1]
     input_injector_close_terminate_exit_code = [int]$inputInjectorClose[7]
+    admin_input_consent_registry_key = "HKLM\$($adminConsentRow[2])"
+    admin_input_consent_cleanup_condition = $adminConsentRow[4]
+    admin_input_consent_scheduler_sequence = [int]$adminConsentSequence[1]
+    admin_input_consent_cleanup_sequence = [int]$adminRegistrySequence[0]
     install_helper_file = $installHelperFile[0]
     daemon_status_fixture_file = $statusFixtureFile[0]
     install_directory_parent = $installDir[0]

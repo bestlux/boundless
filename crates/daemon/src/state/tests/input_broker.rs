@@ -49,6 +49,237 @@ async fn route_broker_test_events(
 }
 
 #[tokio::test]
+async fn receiver_wake_retains_arrivals_without_consuming_input_or_renewing_the_lease() {
+    let (state, root) = service_mode_broker_state("boundless-receiver-wake").await;
+    let peer = join_connected_peer(&state).await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(attach.accepted);
+    let token = &attach.broker_token;
+    let relay = state.input_broker_relay();
+    let last_exchange = relay.last_exchange_at_for_test();
+    let wheel = vec![InputEvent::MouseWheel {
+        delta_x: 0,
+        delta_y: 120,
+    }];
+    route_broker_test_events(&state, &peer, 1, wheel.clone()).await;
+    assert_eq!(
+        state
+            .wait_input_broker_ready(allowed_client(), token, 0)
+            .await,
+        Some(1)
+    );
+
+    // Poll the first wait before issuing the duplicate and enqueuing new work.
+    let (wake, ()) = tokio::join!(
+        biased;
+        state.wait_input_broker_ready(allowed_client(), token, 1),
+        async {
+            assert_eq!(
+                state.wait_input_broker_ready(allowed_client(), token, 1).await,
+                None
+            );
+            route_broker_test_events(&state, &peer, 2, wheel).await;
+        }
+    );
+    assert_eq!(wake, Some(2));
+    assert!(state.input_inject_wake_signal().take_pending());
+    assert_eq!(state.pending_inject_input_frame_count().await, 2);
+    assert!(relay.inflight_inject_batch().is_none());
+    // A pending payload alone must not cause a hot loop after its generation
+    // has been observed. The bounded idle reply returns the same cursor.
+    assert_eq!(
+        state
+            .wait_input_broker_ready(allowed_client(), token, 2)
+            .await,
+        Some(2)
+    );
+    assert_eq!(relay.last_exchange_at_for_test(), last_exchange);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn receiver_wake_rejects_foreign_stale_replaced_and_paused_attachments() {
+    let (state, root) = service_mode_broker_state("boundless-receiver-wake-auth").await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(attach.accepted);
+    let token = &attach.broker_token;
+    for client in [
+        None,
+        verified_client(ALLOWED_USER_SID, 0),
+        verified_client(OTHER_USER_SID, 2),
+        restarted_client(),
+    ] {
+        assert_eq!(state.wait_input_broker_ready(client, token, 1).await, None);
+    }
+    assert_eq!(
+        state
+            .wait_input_broker_ready(allowed_client(), "wrong", 1)
+            .await,
+        None
+    );
+
+    let (old_wait, replacement) = tokio::join!(
+        biased;
+        state.wait_input_broker_ready(allowed_client(), token, 0),
+        state.attach_input_broker(allowed_client(), "reattach".into(), true)
+    );
+    assert!(replacement.accepted);
+    assert_eq!(old_wait, None);
+    let token = &replacement.broker_token;
+    let (paused_wait, ()) = tokio::join!(
+        biased;
+        state.wait_input_broker_ready(allowed_client(), token, 0),
+        async {
+            let paused = state.exchange_input_broker(
+                allowed_client(),
+                token,
+                InputBrokerExchangeObservations {
+                    input_paused: true,
+                    ..Default::default()
+                }
+            ).await;
+            assert!(paused.accepted);
+            assert_eq!(state.wait_input_broker_ready(allowed_client(), token, 1).await, None);
+            assert!(state.exchange_input_broker(allowed_client(), token, Default::default()).await.accepted);
+        }
+    );
+    assert_eq!(paused_wait, None, "resume cannot revive a pre-pause wait");
+    let relay = state.input_broker_relay();
+    let (expired, ()) = tokio::join!(
+        biased;
+        state.wait_input_broker_ready(allowed_client(), token, 0),
+        async {
+            relay.expire_attachment_for_test();
+            relay.notify_input_ready();
+        }
+    );
+    assert_eq!(expired, None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn broker_local_activity_renews_anti_idle_without_forwarding_or_injection_feedback() {
+    let (state, root) = service_mode_broker_state("boundless-broker-local-activity").await;
+    state
+        .set_anti_idle_config_values(true, 300, true, true)
+        .await
+        .expect("anti-idle config");
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(attach.accepted);
+    assert!(state.anti_idle_outbound_pulse().await.is_none());
+
+    let rejected = state
+        .exchange_input_broker(
+            verified_client(OTHER_USER_SID, 2),
+            &attach.broker_token,
+            InputBrokerExchangeObservations {
+                observed_local_activity: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(!rejected.accepted);
+    assert!(
+        state
+            .anti_idle
+            .last_real_local_input_at
+            .read()
+            .await
+            .is_none()
+    );
+
+    for observations in [
+        InputBrokerExchangeObservations {
+            input_paused: true,
+            observed_local_activity: true,
+            ..Default::default()
+        },
+        InputBrokerExchangeObservations {
+            injected_frame_count: 3,
+            ..Default::default()
+        },
+    ] {
+        let reply = state
+            .exchange_input_broker(allowed_client(), &attach.broker_token, observations)
+            .await;
+        assert!(reply.accepted);
+        assert!(
+            state
+                .anti_idle
+                .last_real_local_input_at
+                .read()
+                .await
+                .is_none()
+        );
+        assert!(state.anti_idle_outbound_pulse().await.is_none());
+    }
+
+    let reply = state
+        .exchange_input_broker(
+            allowed_client(),
+            &attach.broker_token,
+            InputBrokerExchangeObservations {
+                observed_local_activity: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(reply.accepted);
+    assert!(!reply.capture_active);
+    assert!(!reply.lock_should_be_active);
+    assert!(!reply.capture_forwarding_authorized);
+    assert!(
+        state
+            .input_broker_relay()
+            .drain_captured_events()
+            .is_empty()
+    );
+    assert!(state.input_broker_relay().drain_handoff_probe().is_none());
+    assert!(
+        state
+            .anti_idle
+            .last_real_local_input_at
+            .read()
+            .await
+            .is_some()
+    );
+    if platform_windows::runtime::anti_idle_power_supported() {
+        assert!(
+            state
+                .anti_idle_outbound_pulse()
+                .await
+                .expect("local activity pulse")
+                .keep_display_on
+        );
+    }
+
+    *state.anti_idle.last_real_local_input_at.write().await =
+        Some(Instant::now() - std::time::Duration::from_secs(301));
+    let reply = state
+        .exchange_input_broker(
+            allowed_client(),
+            &attach.broker_token,
+            InputBrokerExchangeObservations {
+                injected_frame_count: 5,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(reply.accepted);
+    assert!(
+        state.anti_idle_outbound_pulse().await.is_none(),
+        "remote injection cannot keep a cluster awake forever"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn paused_broker_keeps_clipboard_live_and_allows_only_release_recovery() {
     let (state, root) = service_mode_broker_state("boundless-broker-paused-clipboard").await;
     let peer = join_connected_peer(&state).await;
@@ -151,7 +382,14 @@ async fn paused_broker_keeps_clipboard_live_and_allows_only_release_recovery() {
         assert!(!heartbeat.lock_should_be_active && !heartbeat.capture_active);
         assert!(
             state
-                .exchange_clipboard_broker(allowed_client(), &attach.broker_token, None, None, None)
+                .exchange_clipboard_broker(
+                    allowed_client(),
+                    &attach.broker_token,
+                    None,
+                    None,
+                    None,
+                    core_clipboard::ClipboardReadRejection::None
+                )
                 .await
                 .accepted
         );
@@ -164,6 +402,7 @@ async fn paused_broker_keeps_clipboard_live_and_allows_only_release_recovery() {
             Some(ClipboardPayload::Text("local while paused".into())),
             Some(1),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert!(local.accepted);
@@ -174,7 +413,14 @@ async fn paused_broker_keeps_clipboard_live_and_allows_only_release_recovery() {
         .await
         .expect("remote clipboard");
     let remote = state
-        .exchange_clipboard_broker(allowed_client(), &attach.broker_token, None, None, None)
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
         .await;
     assert!(
         matches!(remote.remote_payload.expect("clipboard receipt").payload,
@@ -526,6 +772,210 @@ async fn service_mode_broker_state(prefix: &str) -> (AppState, std::path::PathBu
     apply_startup_mode(&state, InputRuntimeMode::ServiceSessionUnsupported).await;
     state.set_input_broker_allowed_user_sid(ALLOWED_USER_SID);
     (state, root)
+}
+
+#[tokio::test]
+async fn safe_reset_keeps_service_broker_discoverable_without_runtime_mode_transition() {
+    for previous_attachment in ["absent", "fresh", "stale"] {
+        for all in [false, true] {
+            let (state, root) = service_mode_broker_state("boundless-broker-safe-reset").await;
+            if previous_attachment != "absent" {
+                let attach = state
+                    .attach_input_broker(allowed_client(), "broker".into(), true)
+                    .await;
+                assert!(attach.accepted);
+                state.set_input_lock_runtime(true, true).await;
+                if previous_attachment == "stale" {
+                    state.input_broker.expire_attachment_for_test();
+                }
+            }
+            let capture_wake = state.input_capture_wake_signal();
+            let inject_wake = state.input_inject_wake_signal();
+            capture_wake.take_pending();
+            inject_wake.take_pending();
+
+            state.safe_reset(!all, all).await.expect("safe reset");
+
+            assert_eq!(
+                state.input_capture_backend_mode().await,
+                SERVICE_SESSION_UNSUPPORTED_BACKEND_MODE,
+                "{previous_attachment} broker must remain discoverable after reset"
+            );
+            assert_eq!(state.input_lock_runtime().await, (false, false));
+            assert!(
+                capture_wake.take_pending(),
+                "reset must reconcile local capture"
+            );
+            assert!(
+                inject_wake.take_pending(),
+                "reset must wake pending injection"
+            );
+            let attach = state
+                .attach_input_broker(allowed_client(), "broker".into(), true)
+                .await;
+            assert!(attach.accepted);
+            assert_eq!(
+                state.input_capture_backend_mode().await,
+                INPUT_BROKER_BACKEND_MODE
+            );
+            // Lock capability is published by the capture task after attach.
+            state.set_input_lock_runtime(false, true).await;
+            assert_eq!(state.input_lock_runtime().await, (false, true));
+            state.input_broker.expire_attachment_for_test();
+            assert_eq!(
+                state.input_capture_backend_mode().await,
+                SERVICE_SESSION_UNSUPPORTED_BACKEND_MODE,
+                "staleness must be truthful without a capture-loop cache update"
+            );
+            assert_eq!(state.input_lock_runtime().await, (false, false));
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+}
+
+#[tokio::test]
+async fn safe_reset_running_service_runtime_accepts_broker_without_restart() {
+    let (state, root) = service_mode_broker_state("boundless-running-reset-recovery").await;
+    crate::input::start(state.clone(), InputRuntimeMode::ServiceSessionUnsupported);
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !state.transport_events().await.iter().any(|event| {
+            event.kind == "input_capture_backend_mode"
+                && event.detail == SERVICE_SESSION_UNSUPPORTED_BACKEND_MODE
+        }) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("input task must publish its initial unsupported backend");
+
+    state
+        .safe_reset(true, false)
+        .await
+        .expect("reset absent broker");
+    assert_eq!(
+        state.input_capture_backend_mode().await,
+        SERVICE_SESSION_UNSUPPORTED_BACKEND_MODE
+    );
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(attach.accepted);
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while state.input_lock_runtime().await != (false, true) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("same input task must observe broker attach and restore lock support");
+    assert_eq!(
+        state.input_capture_backend_mode().await,
+        INPUT_BROKER_BACKEND_MODE
+    );
+    state.shutdown_runtime_tasks().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn safe_reset_preserves_standalone_capture_capability_and_revokes_authority() {
+    let (state, root) = broker_state("boundless-direct-safe-reset").await;
+    state.set_input_capture_backend_mode("scripted").await;
+    state.set_input_lock_runtime(true, true).await;
+    let peer = join_connected_peer(&state).await;
+    state
+        .set_input_capture_target(Some(&peer))
+        .await
+        .expect("capture");
+    assert!(state.claim_input_owner(&peer, false).await.expect("claim"));
+    let generation = state.input_authorization_generation().await;
+
+    state.safe_reset(true, false).await.expect("reset");
+
+    assert_eq!(state.input_capture_backend_mode().await, "scripted");
+    assert_eq!(state.input_lock_runtime().await, (false, true));
+    assert_eq!(state.input_capture_target().await, None);
+    assert_eq!(state.input_owner().await, None);
+    assert_ne!(state.input_authorization_generation().await, generation);
+    assert!(
+        !state
+            .attach_input_broker(allowed_client(), "broker".into(), true)
+            .await
+            .accepted,
+        "standalone reset must not enable the service broker route"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn safe_reset_retains_only_release_cleanup_across_broker_reattach() {
+    let (state, root) = service_mode_broker_state("boundless-reset-release-recovery").await;
+    let peer = join_connected_peer(&state).await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(state.claim_input_owner(&peer, false).await.expect("claim"));
+    route_broker_test_events(
+        &state,
+        &peer,
+        1,
+        vec![InputEvent::Key {
+            scan_code: 30,
+            state: KeyState::Down,
+            semantics: core_input::KeySemantics::Physical,
+        }],
+    )
+    .await;
+    let uncertain = state
+        .exchange_input_broker(allowed_client(), &attach.broker_token, Default::default())
+        .await;
+    assert_ne!(uncertain.inject_batch_id, 0);
+
+    state.safe_reset(true, false).await.expect("reset");
+
+    let reattach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(reattach.accepted);
+    assert_ne!(reattach.delivery_epoch, attach.delivery_epoch);
+    let recovery = state
+        .exchange_input_broker(allowed_client(), &reattach.broker_token, Default::default())
+        .await;
+    assert!(recovery.accepted);
+    assert_eq!(
+        recovery.inject_frames.len(),
+        1,
+        "uncertain native Down still requires cleanup"
+    );
+    assert_eq!(
+        recovery.inject_frames[0].events,
+        vec![InputEvent::Key {
+            scan_code: 30,
+            state: KeyState::Up,
+            semantics: core_input::KeySemantics::Physical,
+        }]
+    );
+    // An additional reset before cleanup acknowledgment must retain the Up.
+    state.safe_reset(true, false).await.expect("second reset");
+    let reattach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    let recovery = state
+        .exchange_input_broker(allowed_client(), &reattach.broker_token, Default::default())
+        .await;
+    assert_eq!(recovery.inject_frames.len(), 1);
+    let finished = state
+        .exchange_input_broker(
+            allowed_client(),
+            &reattach.broker_token,
+            InputBrokerExchangeObservations {
+                acked_inject_batch_id: recovery.inject_batch_id,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(finished.accepted);
+    assert!(finished.inject_frames.is_empty());
+    assert_eq!(state.pending_inject_frame_stats().await.0, 0);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 async fn join_connected_peer(state: &AppState) -> String {
@@ -2495,6 +2945,241 @@ async fn batch_staging_reads_owner_and_generation_from_one_snapshot() {
 }
 
 #[tokio::test]
+async fn explicit_sharing_off_on_recovers_uncertain_input_after_paused_cleanup() {
+    let (state, root) = service_mode_broker_state("boundless-explicit-input-recovery").await;
+    let peer = join_connected_peer(&state).await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(state.claim_input_owner(&peer, false).await.expect("owner"));
+    route_broker_test_events(
+        &state,
+        &peer,
+        1,
+        vec![InputEvent::Key {
+            scan_code: 30,
+            state: KeyState::Down,
+            semantics: core_input::KeySemantics::Physical,
+        }],
+    )
+    .await;
+    let uncertain = state
+        .exchange_input_broker(allowed_client(), &attach.broker_token, Default::default())
+        .await;
+    let old_generation = uncertain.inject_authorization_generation;
+    assert_ne!(uncertain.inject_batch_id, 0);
+    assert!(
+        state
+            .detach_input_broker_with_reset(
+                allowed_client(),
+                &attach.broker_token,
+                &attach.delivery_epoch,
+                0,
+                true
+            )
+            .await
+    );
+    let paused_attach = state
+        .attach_input_broker(allowed_client(), "paused".into(), false)
+        .await;
+    let cleanup = state
+        .exchange_input_broker(
+            allowed_client(),
+            &paused_attach.broker_token,
+            InputBrokerExchangeObservations {
+                input_paused: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(cleanup.inject_frames.len(), 1);
+    assert_eq!(
+        cleanup.inject_frames[0].events,
+        vec![InputEvent::Key {
+            scan_code: 30,
+            state: KeyState::Up,
+            semantics: core_input::KeySemantics::Physical,
+        }]
+    );
+
+    state
+        .set_feature("share_input".into(), false)
+        .await
+        .expect("explicit disable");
+    state
+        .set_feature("share_input".into(), true)
+        .await
+        .expect("explicit enable");
+    assert!(
+        state.input_owner().await.is_none(),
+        "consent must not restore the former owner"
+    );
+    assert_ne!(state.input_authorization_generation().await, old_generation);
+    // A paused heartbeat already in flight at enable must not revoke consent.
+    let still_paused = state
+        .exchange_input_broker(
+            allowed_client(),
+            &paused_attach.broker_token,
+            InputBrokerExchangeObservations {
+                input_paused: true,
+                inject_backpressure: true,
+                held_input_authorization_generation: old_generation,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(!still_paused.held_input_authorized);
+    assert_eq!(still_paused.inject_batch_id, cleanup.inject_batch_id);
+    assert!(matches!(
+        route_broker_test_events(
+            &state,
+            &peer,
+            2,
+            vec![InputEvent::MouseMove { dx: 2, dy: 0 }]
+        )
+        .await,
+        RouteDecision::IgnoredFeatureDisabled
+    ));
+    let resumed = state
+        .exchange_input_broker(
+            allowed_client(),
+            &paused_attach.broker_token,
+            InputBrokerExchangeObservations {
+                inject_backpressure: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(resumed.accepted);
+    assert!(!resumed.held_input_authorized);
+    assert_eq!(
+        resumed.inject_batch_id, cleanup.inject_batch_id,
+        "explicit enable must preserve mandatory cleanup until its receipt"
+    );
+    assert!(matches!(
+        route_broker_test_events(
+            &state,
+            &peer,
+            3,
+            vec![InputEvent::MouseMove { dx: 3, dy: 0 }]
+        )
+        .await,
+        RouteDecision::Applied { .. }
+    ));
+    let recovery_first = state
+        .exchange_input_broker(
+            allowed_client(),
+            &paused_attach.broker_token,
+            Default::default(),
+        )
+        .await;
+    assert_eq!(recovery_first.inject_batch_id, cleanup.inject_batch_id);
+    assert_eq!(state.pending_inject_frame_stats().await.0, 1);
+    let recovered = state
+        .exchange_input_broker(
+            allowed_client(),
+            &paused_attach.broker_token,
+            InputBrokerExchangeObservations {
+                acked_inject_batch_id: cleanup.inject_batch_id,
+                held_input_authorization_generation: old_generation,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(recovered.accepted && !recovered.held_input_authorized);
+    assert_eq!(recovered.inject_frames.len(), 1);
+    assert_eq!(recovered.inject_frames[0].sequence, 3);
+    assert_eq!(
+        recovered.inject_frames[0].events,
+        vec![InputEvent::MouseMove { dx: 3, dy: 0 }]
+    );
+    assert_ne!(recovered.inject_authorization_generation, old_generation);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn reconnect_attach_and_noop_enable_cannot_reauthorize_quarantined_input() {
+    let (state, root) = service_mode_broker_state("boundless-no-implicit-input-recovery").await;
+    let peer = join_connected_peer(&state).await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(state.claim_input_owner(&peer, false).await.expect("owner"));
+    assert!(
+        state
+            .detach_input_broker_with_reset(
+                allowed_client(),
+                &attach.broker_token,
+                &attach.delivery_epoch,
+                0,
+                true
+            )
+            .await
+    );
+    state
+        .request_peer_reconnect_and_reset(&peer)
+        .await
+        .expect("reconnect");
+    state
+        .set_peer_connected(&peer, true)
+        .await
+        .expect("connected");
+    state
+        .set_feature("share_input".into(), true)
+        .await
+        .expect("no-op enable");
+    let attach = state
+        .attach_input_broker(allowed_client(), "replacement".into(), true)
+        .await;
+    assert!(attach.accepted);
+    for paused in [true, false] {
+        assert!(
+            state
+                .exchange_input_broker(
+                    allowed_client(),
+                    &attach.broker_token,
+                    InputBrokerExchangeObservations {
+                        input_paused: paused,
+                        ..Default::default()
+                    }
+                )
+                .await
+                .accepted
+        );
+    }
+    assert!(matches!(
+        route_broker_test_events(
+            &state,
+            &peer,
+            1,
+            vec![InputEvent::MouseMove { dx: 1, dy: 0 }]
+        )
+        .await,
+        RouteDecision::IgnoredNoOwner
+    ));
+    state
+        .set_feature("share_input".into(), false)
+        .await
+        .expect("explicit disable");
+    state
+        .set_feature("share_input".into(), true)
+        .await
+        .expect("explicit enable");
+    assert!(state.input_owner().await.is_none());
+    assert!(matches!(
+        route_broker_test_events(
+            &state,
+            &peer,
+            2,
+            vec![InputEvent::MouseMove { dx: 2, dy: 0 }]
+        )
+        .await,
+        RouteDecision::Applied { .. }
+    ));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn uncertain_delivery_reset_discards_inflight_batch_and_releases_input_session() {
     let (state, root) = service_mode_broker_state("boundless-broker-reset-input-test").await;
     let peer_id = join_connected_peer(&state).await;
@@ -2986,6 +3671,7 @@ async fn clipboard_broker_exchange_routes_local_payloads_to_connected_peers() {
             Some(ClipboardPayload::Text("broker-local".to_string())),
             Some(1),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
 
@@ -3027,7 +3713,14 @@ async fn newer_local_clipboard_payload_supersedes_broker_inflight_remote() {
         .expect("enqueue remote clipboard");
 
     let staged = state
-        .exchange_clipboard_broker(allowed_client(), &attach.broker_token, None, None, None)
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
         .await;
     assert!(staged.remote_payload.is_some());
     state
@@ -3042,6 +3735,7 @@ async fn newer_local_clipboard_payload_supersedes_broker_inflight_remote() {
             Some(ClipboardPayload::Text("new local".to_string())),
             Some(2),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert!(local.accepted);
@@ -3055,7 +3749,14 @@ async fn newer_local_clipboard_payload_supersedes_broker_inflight_remote() {
     );
 
     let next = state
-        .exchange_clipboard_broker(allowed_client(), &attach.broker_token, None, None, None)
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
         .await;
     assert!(
         next.remote_payload.is_none(),
@@ -3079,6 +3780,83 @@ async fn newer_local_clipboard_payload_supersedes_broker_inflight_remote() {
 }
 
 #[tokio::test]
+async fn shell_file_copy_supersedes_old_image_and_rejects_late_decode_without_losing_new_copy() {
+    use app_services::shell_files::ShellFileExchange;
+    let (state, root) = service_mode_broker_state("boundless-shell-clipboard-order").await;
+    let peer = join_connected_peer(&state).await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "fixture".into(), true)
+        .await;
+    let old_image = ClipboardPayload::Image(minimal_bmp_payload(12));
+    let none = core_clipboard::ClipboardReadRejection::None;
+    state
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            Some(old_image.clone()),
+            Some(8),
+            None,
+            none,
+        )
+        .await;
+    let in_flight = state.drain_outgoing(&peer).await;
+    assert!(
+        in_flight
+            .iter()
+            .any(|payload| matches!(payload, OutboundPayload::ClipboardImage { .. }))
+    );
+    let file_copy = || ShellFileExchange {
+        clipboard_sequence: 9,
+        source_path: Some("C:\\synthetic\\file.txt".into()),
+        ..Default::default()
+    };
+    state
+        .exchange_shell_file_broker(allowed_client(), &attach.broker_token, file_copy())
+        .await
+        .unwrap();
+    state.requeue_outgoing_front(&peer, in_flight).await;
+    assert!(
+        state.drain_outgoing(&peer).await.is_empty(),
+        "older image cursor/replay must not survive a file copy"
+    );
+    state
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            Some(old_image),
+            Some(8),
+            None,
+            none,
+        )
+        .await;
+    assert!(
+        state.drain_outgoing(&peer).await.is_empty(),
+        "slow older decode must not recreate image replay"
+    );
+    state
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            Some(ClipboardPayload::Text("newest".into())),
+            Some(10),
+            None,
+            none,
+        )
+        .await;
+    state
+        .exchange_shell_file_broker(allowed_client(), &attach.broker_token, file_copy())
+        .await
+        .unwrap();
+    assert!(
+        state.drain_outgoing(&peer).await.iter().any(
+            |payload| matches!(payload, OutboundPayload::ClipboardText { text } if text == "newest")
+        ),
+        "late file observation must preserve newer text"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn same_clipboard_sequence_retry_does_not_discard_newer_remote() {
     let (state, root) =
         service_mode_broker_state("boundless-broker-clipboard-sequence-retry-test").await;
@@ -3095,6 +3873,7 @@ async fn same_clipboard_sequence_retry_does_not_discard_newer_remote() {
             Some(ClipboardPayload::Text("local".to_string())),
             Some(44),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert_eq!(
@@ -3108,7 +3887,14 @@ async fn same_clipboard_sequence_retry_does_not_discard_newer_remote() {
         .await
         .expect("enqueue newer remote");
     let staged = state
-        .exchange_clipboard_broker(allowed_client(), &attach.broker_token, None, None, None)
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
         .await;
     assert!(staged.remote_payload.is_some());
 
@@ -3119,6 +3905,7 @@ async fn same_clipboard_sequence_retry_does_not_discard_newer_remote() {
             Some(ClipboardPayload::Text("local".to_string())),
             Some(44),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert_eq!(
@@ -3137,6 +3924,7 @@ async fn same_clipboard_sequence_retry_does_not_discard_newer_remote() {
             Some(ClipboardPayload::Text("local".to_string())),
             Some(45),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert!(
@@ -3163,6 +3951,7 @@ async fn invalid_local_clipboard_payload_reports_deterministic_rejection() {
             Some(ClipboardPayload::Image(vec![0; 64])),
             Some(3),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert!(outcome.accepted);
@@ -3171,6 +3960,78 @@ async fn invalid_local_clipboard_payload_reports_deterministic_rejection() {
         ClipboardBrokerLocalPayloadDisposition::DeterministicRejected
     );
 
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn clipboard_status_reports_rejection_receipt_failure_and_native_ack_separately() {
+    let (state, root) = service_mode_broker_state("boundless-clipboard-status-test").await;
+    let peer = join_connected_peer(&state).await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "test-broker".into(), true)
+        .await;
+    let rejection = core_clipboard::ClipboardReadRejection::ImageDimensionsTooLarge;
+    let denied = state
+        .exchange_clipboard_broker(None, &attach.broker_token, None, None, None, rejection)
+        .await;
+    assert!(!denied.accepted);
+    assert!(state.clipboard.sync.read().await.last_status.is_empty());
+    let reported = state
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            rejection,
+        )
+        .await;
+    assert!(reported.accepted);
+    assert_eq!(state.clipboard.sync.read().await.last_status, "rejected");
+    assert_eq!(
+        state.clipboard.sync.read().await.last_reason,
+        "image_dimensions_too_large"
+    );
+    let png = core_clipboard::images::png_from_native_bmp(&minimal_bmp_payload(64)).unwrap();
+    state
+        .enqueue_remote_clipboard_image(&peer, png)
+        .await
+        .unwrap();
+    assert_eq!(state.clipboard.sync.read().await.last_status, "received");
+    let staged = state
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
+        .await;
+    let remote = staged.remote_payload.unwrap();
+    assert_eq!(state.clipboard.sync.read().await.last_status, "received");
+    for applied in [false, true] {
+        state
+            .exchange_clipboard_broker(
+                allowed_client(),
+                &attach.broker_token,
+                None,
+                None,
+                Some(ClipboardBrokerApplyReport {
+                    source_peer_id: remote.peer_id.clone(),
+                    hash: remote.hash.clone(),
+                    applied,
+                    message: String::new(),
+                    ..Default::default()
+                }),
+                core_clipboard::ClipboardReadRejection::None,
+            )
+            .await;
+        assert_eq!(
+            state.clipboard.sync.read().await.last_status,
+            if applied { "applied" } else { "apply_failed" }
+        );
+    }
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -3188,7 +4049,14 @@ async fn clipboard_broker_remote_payload_waits_for_apply_report_before_echo_supp
         .expect("enqueue remote clipboard");
 
     let staged = state
-        .exchange_clipboard_broker(allowed_client(), &attach.broker_token, None, None, None)
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
         .await;
     assert!(staged.accepted);
     let remote = staged
@@ -3216,7 +4084,9 @@ async fn clipboard_broker_remote_payload_waits_for_apply_report_before_echo_supp
                 hash: remote.hash.clone(),
                 applied: true,
                 message: String::new(),
+                ..Default::default()
             }),
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert!(reported.accepted);
@@ -3243,7 +4113,14 @@ async fn remote_apply_echo_does_not_supersede_newer_pending_remote() {
         .await
         .expect("enqueue remote A");
     let first = state
-        .exchange_clipboard_broker(allowed_client(), &attach.broker_token, None, None, None)
+        .exchange_clipboard_broker(
+            allowed_client(),
+            &attach.broker_token,
+            None,
+            None,
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
         .await;
     let remote_a = first.remote_payload.expect("stage remote A");
     state
@@ -3262,7 +4139,9 @@ async fn remote_apply_echo_does_not_supersede_newer_pending_remote() {
                 hash: remote_a.hash,
                 applied: true,
                 message: String::new(),
+                ..Default::default()
             }),
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert_eq!(
@@ -3284,6 +4163,7 @@ async fn remote_apply_echo_does_not_supersede_newer_pending_remote() {
             Some(ClipboardPayload::Text("remote-a".to_string())),
             Some(77),
             None,
+            core_clipboard::ClipboardReadRejection::None,
         )
         .await;
     assert!(

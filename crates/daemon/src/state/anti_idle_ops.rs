@@ -9,7 +9,14 @@ impl AppState {
     }
 
     pub(crate) async fn anti_idle_runtime_state(&self) -> AntiIdleRuntimeState {
-        *self.anti_idle.runtime.read().await
+        let mut runtime = *self.anti_idle.runtime.read().await;
+        if self.input_broker.service_session_input() {
+            // A cached status cannot outlive its native lease or attachment,
+            // even when the policy worker is delayed or retrying an OS error.
+            (runtime.display_active, runtime.display_state) =
+                self.session_display_status(runtime.display_required).await;
+        }
+        runtime
     }
 
     pub async fn set_anti_idle_config_values(
@@ -106,6 +113,8 @@ impl AppState {
         removed
     }
 
+    /// Computes desired policy. The daemon owns the system assertion; an
+    /// authenticated interactive broker owns display application in service mode.
     pub(crate) async fn reconcile_anti_idle_runtime(&self) -> AntiIdleRuntimeState {
         let config = self.anti_idle_config().await;
         let now = Instant::now();
@@ -151,25 +160,36 @@ impl AppState {
             && config.enabled
             && pending_reason != AntiIdleAssertionReason::None
             && !battery_suppressed;
+        // A peer may request a lit display, but cannot override this machine's
+        // explicit display opt-out or master/battery policy.
         let display_required = active
-            && ((local_recent_input_active && config.keep_display_on) || remote_display_required);
+            && config.keep_display_on
+            && (local_recent_input_active || remote_display_required);
         let reason = if active {
             pending_reason
         } else {
             AntiIdleAssertionReason::None
         };
         let desired_execution_state_flags =
-            platform_windows::runtime::anti_idle_execution_state_flags(active, display_required);
-        let next = AntiIdleRuntimeState {
+            platform_windows::runtime::anti_idle_execution_state_flags(
+                active,
+                display_required && !self.input_broker.service_session_input(),
+            );
+        let (display_active, display_state) = self.session_display_status(display_required).await;
+        AntiIdleRuntimeState {
             supported,
             enabled: config.enabled,
             active,
             display_required,
+            display_active,
+            display_state,
             battery_suppressed,
             reason,
             desired_execution_state_flags,
-        };
+        }
+    }
 
+    pub(crate) async fn publish_anti_idle_runtime(&self, next: AntiIdleRuntimeState) {
         let mut runtime = self.anti_idle.runtime.write().await;
         let previous = *runtime;
         if previous != next {
@@ -179,11 +199,13 @@ impl AppState {
                 kind: "anti_idle_state_changed".to_string(),
                 peer_id: "self".to_string(),
                 detail: format!(
-                    "supported={} enabled={} active={} display_required={} battery_suppressed={} reason={}",
+                    "supported={} enabled={} active={} display_required={} display_active={} display_state={} battery_suppressed={} reason={}",
                     next.supported,
                     next.enabled,
                     next.active,
                     next.display_required,
+                    next.display_active,
+                    next.display_state,
                     next.battery_suppressed,
                     next.reason.as_str()
                 ),
@@ -219,14 +241,12 @@ impl AppState {
                     direction: "local".to_string(),
                     kind: "anti_idle_skipped_on_battery".to_string(),
                     peer_id: "self".to_string(),
-                    detail: format!("reason={}", pending_reason.as_str()),
+                    detail: "battery policy suppresses recent activity assertion".to_string(),
                     size_bytes: 0,
                 });
             }
             *runtime = next;
         }
-
-        next
     }
 
     pub(crate) fn notify_anti_idle_wake(&self, source: &str) {
@@ -285,6 +305,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_display_snapshot_does_not_reuse_cached_acknowledgment_after_broker_loss() {
+        let (state, root) = test_state().await;
+        state.input_broker.mark_service_session_input();
+        let cached = AntiIdleRuntimeState {
+            display_required: true,
+            display_active: true,
+            display_state: "active",
+            ..Default::default()
+        };
+        state.publish_anti_idle_runtime(cached).await;
+        let current = state.anti_idle_runtime_state().await;
+        assert!(!current.display_active);
+        assert_eq!(current.display_state, "broker_unavailable");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn service_policy_never_assigns_display_assertion_to_session_zero() {
+        let (state, root) = test_state().await;
+        state.input_broker.mark_service_session_input();
+        state
+            .set_anti_idle_config_values(true, 300, true, true)
+            .await
+            .expect("configure");
+        state.note_real_local_input_activity().await;
+        let desired = state.reconcile_anti_idle_runtime().await;
+        assert_eq!(desired.display_required, desired.supported);
+        assert_eq!(
+            desired.desired_execution_state_flags,
+            platform_windows::runtime::anti_idle_execution_state_flags(desired.active, false),
+            "the interactive session must own its display assertion"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn anti_idle_setting_rejects_invalid_window_values() {
         let (state, root) = test_state().await;
         let err = state
@@ -306,11 +362,64 @@ mod tests {
         if platform_windows::runtime::anti_idle_power_supported() {
             let pulse = pulse.expect("recent local input should produce pulse");
             assert_eq!(pulse.interval, Duration::from_secs(30));
-            assert!(!pulse.keep_display_on);
+            assert!(pulse.keep_display_on);
         } else {
             assert!(pulse.is_none());
         }
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn remote_activity_honors_recipient_display_and_master_opt_outs_and_expires() {
+        let (state, peer_id, root) = test_state_with_peer().await;
+        state
+            .set_anti_idle_config_values(true, 300, true, false)
+            .await
+            .expect("display opt-out");
+        state.note_remote_anti_idle_pulse(&peer_id, true).await;
+        let desired = state.reconcile_anti_idle_runtime().await;
+        assert_eq!(desired.active, desired.supported);
+        assert!(
+            !desired.display_required,
+            "sender cannot override recipient display choice"
+        );
+        assert!(
+            !state.anti_idle_runtime_state().await.active,
+            "policy alone must not publish a successful Windows assertion"
+        );
+
+        state
+            .set_anti_idle_config_values(false, 300, true, true)
+            .await
+            .expect("master opt-out");
+        let disabled = state.reconcile_anti_idle_runtime().await;
+        assert!(!disabled.active);
+        assert!(!disabled.display_required);
+
+        state
+            .set_anti_idle_config_values(true, 300, true, true)
+            .await
+            .expect("re-enable");
+        state
+            .anti_idle
+            .remote_activity_until_by_peer
+            .write()
+            .await
+            .get_mut(&peer_id)
+            .expect("remote lease")
+            .until = Instant::now() - Duration::from_secs(1);
+        let expired = state.reconcile_anti_idle_runtime().await;
+        assert!(!expired.active);
+        assert!(!expired.display_required);
+        assert!(
+            state
+                .anti_idle
+                .remote_activity_until_by_peer
+                .read()
+                .await
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

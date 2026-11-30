@@ -158,6 +158,14 @@ where
     .await;
     prune_orphaned_clipboard_transfer_flows(state, peer_id, writer_ctx.outbound_transfer_flow)
         .await;
+    if result.is_ok() {
+        // The session is the sole consumer of this peer's bulk queue. Every
+        // drained cursor has now completed, been dropped, or passed through
+        // requeue's supersession check; old hash tombstones can be retired.
+        state
+            .clear_obsolete_inflight_clipboard_replays_for_peer(peer_id)
+            .await;
+    }
     result
 }
 
@@ -176,6 +184,20 @@ async fn coalesce_pending_clipboard_payloads(
     pending: Vec<OutboundPayload>,
     outbound_transfer_flow: &mut OutboundTransferFlows,
 ) -> Vec<OutboundPayload> {
+    let mut current = Vec::with_capacity(pending.len());
+    for payload in pending {
+        if state
+            .should_drop_obsolete_inflight_clipboard_payload(peer_id, &payload)
+            .await
+        {
+            if let OutboundPayload::ClipboardImageCursor { transfer_id, .. } = &payload {
+                remove_outbound_transfer_flow(outbound_transfer_flow, transfer_id);
+            }
+        } else {
+            current.push(payload);
+        }
+    }
+    let pending = current;
     let latest_clipboard_index = if state.has_queued_outgoing_clipboard_payload(peer_id).await {
         None
     } else {
@@ -466,6 +488,33 @@ where
         return Ok(SendPayloadOutcome::Dropped);
     }
     match payload {
+        OutboundPayload::ShellFileReceiptResult {
+            transfer_id,
+            result,
+        } => {
+            send_message(
+                writer_ctx.writer,
+                &WireMessage::ShellFileReceiptResult {
+                    transfer_id: transfer_id.clone(),
+                    result: *result,
+                },
+                writer_ctx.frame_buffer,
+            )
+            .await?;
+            Ok(SendPayloadOutcome::Sent)
+        }
+        OutboundPayload::ShellDragControl { transfer_id, phase } => {
+            send_message(
+                writer_ctx.writer,
+                &WireMessage::ShellDragControl {
+                    transfer_id: transfer_id.clone(),
+                    phase: *phase,
+                },
+                writer_ctx.frame_buffer,
+            )
+            .await?;
+            Ok(SendPayloadOutcome::Sent)
+        }
         OutboundPayload::ClipboardText { text } => {
             let message = WireMessage::ClipboardText {
                 machine_id: local_machine_id.to_string(),
@@ -511,7 +560,7 @@ where
                     writer_ctx.writer,
                     &WireMessage::ClipboardImage {
                         machine_id: local_machine_id.to_string(),
-                        data: image_bmp.clone(),
+                        data: image_bmp.to_vec(),
                     },
                     writer_ctx.frame_buffer,
                 )
@@ -538,7 +587,7 @@ where
             Ok(SendPayloadOutcome::SentClipboardCursor {
                 requeue: Some(OutboundPayload::ClipboardImageCursor {
                     transfer_id,
-                    image_bmp: std::sync::Arc::from(image_bmp.clone()),
+                    image_bmp: image_bmp.clone(),
                     offset_bytes: 0,
                 }),
                 completed: None,
@@ -636,17 +685,25 @@ where
                 *total_bytes,
                 state.file_transfer_max_bytes().await,
             )?;
-            send_message(
-                writer_ctx.writer,
-                &WireMessage::FileStart {
+            let message = match state
+                .outbound_shell_file_delivery(peer_id, transfer_id)
+                .await
+            {
+                Some(delivery) => WireMessage::ShellFileStart {
+                    machine_id: local_machine_id.to_string(),
+                    transfer_id: transfer_id.clone(),
+                    file_name: file_name.clone(),
+                    total_bytes: *total_bytes,
+                    drag: delivery == app_services::shell_files::ShellFileDelivery::Drag,
+                },
+                None => WireMessage::FileStart {
                     machine_id: local_machine_id.to_string(),
                     transfer_id: transfer_id.clone(),
                     file_name: file_name.clone(),
                     total_bytes: *total_bytes,
                 },
-                writer_ctx.frame_buffer,
-            )
-            .await?;
+            };
+            send_message(writer_ctx.writer, &message, writer_ctx.frame_buffer).await?;
             register_outbound_transfer_flow(writer_ctx.outbound_transfer_flow, transfer_id.clone());
             state.mark_file_transfer_active(transfer_id).await;
             state.record_transport_event(TransportEventRecord {

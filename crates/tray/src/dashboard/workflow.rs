@@ -353,6 +353,14 @@ impl DashboardApp {
             ui.heading("Sharing");
             ui.add_space(4.0);
             ui.label("Choose what you share with your trusted PCs.");
+            if let Some((message, warning)) = clipboard_status_message(
+                &self.snapshot.clipboard_runtime.last_status,
+                &self.snapshot.clipboard_runtime.last_reason,
+            ) {
+                let text = egui::RichText::new(message);
+                ui.label(if warning { text.color(egui::Color32::from_rgb(224, 159, 60)) } else { text.weak() });
+                ui.add_space(4.0);
+            }
             for (name, label) in [
                 ("share_input", "Share keyboard and mouse"),
                 ("share_clipboard", "Share clipboard"),
@@ -463,7 +471,7 @@ impl DashboardApp {
             ui.add_space(4.0);
             let handoff = self.snapshot.input_handoff_config.clone();
             let runtime = self.snapshot.input_runtime.clone();
-            ui.collapsing("Input details and administrator apps", |ui| {
+            ui.collapsing("Input details", |ui| {
             ui.label(
                 egui::RichText::new(format!(
                     "Capture: {}  |  Backend: {}  |  Queue: {}/{}",
@@ -538,6 +546,14 @@ impl DashboardApp {
                     .italics(),
                 );
             }
+            if !runtime.lock_supported {
+                ui.label(
+                    egui::RichText::new("Input locking is unavailable until the input broker attaches")
+                        .weak()
+                        .italics(),
+                );
+            }
+            });
             let elevated_status = self
                 .elevated_input_controller
                 .as_ref()
@@ -576,12 +592,20 @@ impl DashboardApp {
                 }
                 ui.label(
                     egui::RichText::new(
-                        "Enable only when you need to control an administrator-launched app. Windows asks each time you enable it for a tray session; the current dogfood build is unsigned, so the prompt identifies an unknown publisher.",
+                        "Enable once on this PC to control administrator-launched apps after restarting Boundless or signing in. Windows asks for permission during setup; the current dogfood helper is unsigned, so the prompt identifies an unknown publisher. Disable here to remove the saved permission.",
                     )
                     .weak()
                     .size(12.0),
                 );
-                if elevated_status.signature_trust
+                if elevated_status.persistent_enabled {
+                    ui.label(egui::RichText::new(if elevated_status.resuming {
+                        "Restoring administrator-app control from your saved choice…"
+                    } else { "Administrator-app control is enabled for future sign-ins" }).weak());
+                }
+                if matches!(elevated_status.state,
+                    platform_windows::elevated_input::InputInjectorState::ReadyPendingIdle
+                        | platform_windows::elevated_input::InputInjectorState::Active)
+                    && elevated_status.signature_trust
                     == platform_windows::elevated_input::InputInjectorSignatureTrust::UnsignedDogfood
                 {
                     ui.label(
@@ -591,13 +615,14 @@ impl DashboardApp {
                 }
 
                 let can_enable = elevated_backend_supported
+                    && !elevated_status.resuming
                     && elevated_status.direct_fallback_safe
                     && matches!(
                         elevated_status.state,
                         platform_windows::elevated_input::InputInjectorState::Off
                             | platform_windows::elevated_input::InputInjectorState::Unavailable
                     );
-                let can_disable = matches!(
+                let can_disable = elevated_status.persistent_enabled || matches!(
                     elevated_status.state,
                     platform_windows::elevated_input::InputInjectorState::Prompting
                         | platform_windows::elevated_input::InputInjectorState::ReadyPendingIdle
@@ -617,7 +642,9 @@ impl DashboardApp {
                             .is_some_and(ElevatedInputController::request_enable);
                         if started {
                             self.push_toast(
-                                "Approve the Windows permission prompt on this PC".to_string(),
+                                if elevated_status.persistent_enabled {
+                                    "Restoring administrator-app control from your saved choice".to_string()
+                                } else { "Approve the Windows permission prompt once on this PC".to_string() },
                                 false,
                             );
                         } else {
@@ -647,7 +674,7 @@ impl DashboardApp {
                         }
                     }
                 });
-                if !elevated_status.direct_fallback_safe {
+                if elevated_status.cleanup_blocks_input() {
                     ui.label(
                         egui::RichText::new(
                             "Direct input fallback is blocked until elevated cleanup is confirmed. Quit and relaunch Boundless if this state persists.",
@@ -655,14 +682,16 @@ impl DashboardApp {
                         .color(egui::Color32::LIGHT_RED),
                     );
                 }
-            });
-            if !runtime.lock_supported {
-                ui.label(
-                    egui::RichText::new("Input locking is unavailable on this platform")
-                        .weak()
-                        .italics(),
-                );
-            }
+                if elevated_status.direct_fallback_safe
+                    && elevated_status.reason == platform_windows::elevated_input::InputInjectorReason::ParentExited
+                {
+                    ui.label(
+                        egui::RichText::new(
+                            "Administrator-app control stopped unexpectedly. If input sharing has stopped, use Pause input, then Resume input on Home.",
+                        )
+                        .color(egui::Color32::LIGHT_YELLOW),
+                    );
+                }
             });
             ui.collapsing("Pointer behavior", |ui| {
             let mut block_screen_corners = handoff.block_screen_corners;
@@ -746,10 +775,11 @@ impl DashboardApp {
             // ── Peer Availability ─────────────────────────────────────
             ui.add_space(8.0);
             });
-            ui.collapsing("Keep PCs awake", |ui| {
+            egui::CollapsingHeader::new("Keep PCs awake").default_open(true).show(ui, |ui| {
             ui.add_space(4.0);
             let anti_idle_config = self.snapshot.anti_idle_config.clone();
             let anti_idle_status = self.snapshot.anti_idle_status.clone();
+            ui.label("Recent keyboard or mouse activity keeps connected PCs awake. New setups also keep displays on while plugged in; existing settings are preserved.");
             let anti_idle_status_text = if !anti_idle_status.supported {
                 "Unsupported on this platform"
             } else if anti_idle_status.active {
@@ -782,6 +812,23 @@ impl DashboardApp {
                 .weak(),
             );
             if anti_idle_status.supported {
+                if anti_idle_status.display_required {
+                    if anti_idle_status.display_active {
+                        ui.label("Keep display on: Windows request applied in your desktop session.");
+                    } else {
+                        let display_message = match anti_idle_status.display_state.as_str() {
+                            "apply_failed" => "Windows could not apply the display request; retrying.",
+                            "broker_unavailable" | "awaiting_broker" => "Waiting for the desktop connection to keep the display on.",
+                            _ => "Waiting for Windows to acknowledge the display request.",
+                        };
+                        let warning_color = if ui.visuals().dark_mode {
+                            egui::Color32::from_rgb(230, 170, 70)
+                        } else {
+                            egui::Color32::from_rgb(125, 75, 0)
+                        };
+                        ui.colored_label(warning_color, display_message);
+                    }
+                }
                 let mut anti_idle_enabled = anti_idle_config.enabled;
                 if ui
                     .checkbox(
@@ -918,6 +965,37 @@ fn input_sharing_health(backend_mode: &str) -> SharingHealth {
     }
 }
 
+fn clipboard_status_message(status: &str, reason: &str) -> Option<(&'static str, bool)> {
+    let message = match status {
+        "rejected" => match reason {
+            "image_too_large" => {
+                "Image was not shared: its compressed size exceeds 16 MiB. Send it as a file instead."
+            }
+            "image_dimensions_too_large" => {
+                "Image was not shared: it exceeds the image dimensions or decoded memory limit. Resize it or send it as a file."
+            }
+            "text_too_large" => {
+                "Text was not shared: it exceeds the clipboard size limit. Send it as a file instead."
+            }
+            "invalid_image" => {
+                "Image was not shared: the clipboard image is invalid or unsupported. Try copying it from an image editor."
+            }
+            _ => {
+                "Clipboard was not shared because it did not pass validation. Try copying it again, or send it as a file."
+            }
+        },
+        "apply_failed" => {
+            "Received clipboard could not be applied. Another application may be holding the clipboard; copy again to retry."
+        }
+        "queued" => "Clipboard queued for your connected PCs.",
+        "waiting_for_peer" => "Clipboard saved for sharing when a trusted PC connects.",
+        "received" => "Clipboard received; waiting for the local clipboard.",
+        "applied" => "Received clipboard is ready to paste.",
+        _ => return None,
+    };
+    Some((message, matches!(status, "rejected" | "apply_failed")))
+}
+
 fn clipboard_sharing_health(backend_mode: &str) -> SharingHealth {
     match backend_mode {
         "user_session_broker" | "direct" => SharingHealth::Healthy,
@@ -938,6 +1016,24 @@ fn render_sharing_health(ui: &mut egui::Ui, label: &str, health: SharingHealth) 
 #[cfg(test)]
 mod sharing_health_tests {
     use super::*;
+
+    #[test]
+    fn clipboard_receipt_does_not_claim_native_publication() {
+        let received = clipboard_status_message("received", "none").unwrap();
+        assert!(received.0.contains("waiting"));
+        let applied = clipboard_status_message("applied", "none").unwrap();
+        assert!(applied.0.contains("ready to paste"));
+        assert!(
+            clipboard_status_message("rejected", "image_dimensions_too_large")
+                .unwrap()
+                .1
+        );
+        assert!(
+            clipboard_status_message("apply_failed", "apply_failed")
+                .unwrap()
+                .1
+        );
+    }
 
     #[test]
     fn sharing_health_distinguishes_healthy_degraded_and_unknown_backends() {

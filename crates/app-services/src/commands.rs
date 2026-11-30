@@ -177,11 +177,27 @@ pub struct InputBrokerAttachCommand {
     pub protocol_revision: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct InputBrokerReadyCommand {
+    pub verified_client: Option<VerifiedControlClient>,
+    pub broker_token: String,
+    pub after_generation: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionDisplayExchangeCommand {
+    pub verified_client: Option<VerifiedControlClient>,
+    pub broker_token: String,
+    pub applied_generation: u64,
+    pub applied: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InputBrokerExchangeCommand {
     pub verified_client: Option<VerifiedControlClient>,
     pub broker_token: String,
     pub captured_events: Vec<core_input::InputEvent>,
+    pub observed_local_activity: bool,
     pub cursor: Option<(i32, i32)>,
     pub virtual_bounds: Option<(i32, i32, i32, i32)>,
     pub escape_unlock_count: u32,
@@ -211,6 +227,8 @@ pub struct ClipboardBrokerApplyReportCommand {
     pub hash: String,
     pub applied: bool,
     pub message: String,
+    pub replaced_sequence: Option<u64>,
+    pub applied_sequence: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -219,6 +237,8 @@ pub struct ClipboardBrokerExchangeCommand {
     pub broker_token: String,
     pub local_payload: Option<ClipboardPayload>,
     pub local_sequence: Option<u64>,
+    #[serde(default)]
+    pub local_read_status: core_clipboard::ClipboardReadRejection,
     pub apply_report: Option<ClipboardBrokerApplyReportCommand>,
 }
 

@@ -315,6 +315,22 @@ impl DashboardApp {
                 });
                 ui.separator();
 
+                if self.input_conflict == Ok(true) {
+                    egui::Frame::new()
+                        .fill(ui.visuals().faint_bg_color)
+                        .stroke(egui::Stroke::new(1.0_f32, ui.visuals().warn_fg_color))
+                        .inner_margin(10.0)
+                        .corner_radius(6.0)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.strong("Mouse Without Borders is also running");
+                            ui.label("Running both apps can interfere with keyboard, mouse and clipboard sharing. Exit Mouse Without Borders or turn it off in PowerToys while using Boundless.");
+                        });
+                    ui.add_space(8.0);
+                } else if self.input_conflict.is_err() && self.selected_tab == Tab::Support {
+                    ui.label("Could not check for other input-sharing apps in this Windows session.");
+                    ui.add_space(8.0);
+                }
                 self.render_service_recovery_banner(ui, &ctx);
                 if !self.snapshot.daemon_online && self.selected_tab != Tab::Status {
                     ui.strong("Status unavailable. Saved information may be out of date.");

@@ -10,7 +10,7 @@ pub mod client_identity;
 /// Exact protocol revision for the out-of-process input broker contract.
 /// Protobuf's default zero represents an unversioned/older peer and is always
 /// rejected; tray and daemon must negotiate this value before local locking.
-pub const INPUT_BROKER_PROTOCOL_REVISION: u32 = 7;
+pub const INPUT_BROKER_PROTOCOL_REVISION: u32 = 9;
 
 /// Exact protocol revision for the dedicated elevated input injector.
 pub const INPUT_INJECTOR_PROTOCOL_REVISION: u32 = 1;
@@ -19,10 +19,10 @@ pub const INPUT_INJECTOR_PROTOCOL_REVISION: u32 = 1;
 /// existing core-input policy already caps a frame at 256 events.
 pub const INPUT_INJECTOR_MAX_EVENTS: usize = core_input::MAX_EVENTS_PER_FRAME;
 
-/// The clipboard policy permits 8 MiB bitmap payloads. Reserve another MiB
+/// The clipboard policy permits 16 MiB encoded image payloads. Reserve another MiB
 /// for the broker token, protobuf framing, and future envelope fields so a
 /// policy-valid image cannot trip tonic's 4 MiB unary default.
-pub const CONTROL_PLANE_MAX_MESSAGE_BYTES: usize = 9 * 1024 * 1024;
+pub const CONTROL_PLANE_MAX_MESSAGE_BYTES: usize = 17 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {
@@ -34,10 +34,10 @@ mod tests {
     use prost::Message;
 
     #[test]
-    fn policy_max_bitmap_fits_broker_request_and_reply_envelopes() {
-        const POLICY_MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+    fn policy_max_image_fits_broker_request_and_reply_envelopes() {
+        const POLICY_MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
         let payload = ClipboardBrokerPayload {
-            payload: Some(clipboard_broker_payload::Payload::ImageBmp(vec![
+            payload: Some(clipboard_broker_payload::Payload::ImagePng(vec![
                 0;
                 POLICY_MAX_IMAGE_BYTES
             ])),
@@ -48,6 +48,7 @@ mod tests {
             apply_report: None,
             local_sequence_valid: true,
             local_sequence: 1,
+            local_read_status: 0,
         };
         let reply = ClipboardBrokerExchangeReply {
             accepted: true,

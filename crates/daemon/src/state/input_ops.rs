@@ -1,5 +1,15 @@
 use super::*;
 
+fn pending_inject_head_ready(queue: &VecDeque<PendingInjectInputFrame>, now: Instant) -> bool {
+    // Retained input is FIFO. A future retry at the head blocks later ready
+    // frames; re-notifying it would wake and requeue the same slice forever.
+    // The runtime schedules that head's deadline, while new input and owner
+    // revocation keep their independent wake signals.
+    queue
+        .front()
+        .is_some_and(|frame| frame.next_retry_at.is_none_or(|deadline| deadline <= now))
+}
+
 #[derive(Debug)]
 struct PendingInjectEnqueueReport {
     enqueued: bool,
@@ -406,6 +416,7 @@ impl AppState {
                 .await;
             }
             if report.enqueued {
+                self.input_broker.notify_input_ready();
                 self.notify_input_inject_wake("incoming_frame");
                 self.record_input_inject_queued(
                     peer_id,
@@ -460,56 +471,6 @@ impl AppState {
         queue.drain(..drain_count).collect()
     }
 
-    pub async fn requeue_pending_inject_input_frames_back(
-        &self,
-        frames: Vec<PendingInjectInputFrame>,
-    ) {
-        if frames.is_empty() {
-            return;
-        }
-
-        let mut queue = self.input.inject.pending_inject_frames.write().await;
-        for frame in frames {
-            if let Some((older_sequence, newer_sequence, merged_event_count)) =
-                try_coalesce_pending_inject_back(&mut queue, &frame)
-            {
-                self.record_input_queue_coalesced(
-                    "inject",
-                    "requeue",
-                    older_sequence,
-                    newer_sequence,
-                    merged_event_count,
-                );
-                continue;
-            }
-
-            if queue.len() >= MAX_PENDING_INJECT_INPUT_FRAMES {
-                let dropped = remove_oldest_coalescible_pending_inject_frame(&mut queue)
-                    .map(|frame| (frame, "evict_oldest_move"))
-                    .or_else(|| {
-                        queue
-                            .pop_front()
-                            .map(|frame| (frame, "evict_oldest_fallback"))
-                    });
-                if let Some((dropped, reason)) = dropped {
-                    self.record_input_queue_overflow_drop(
-                        "inject",
-                        &dropped.peer_id,
-                        dropped.sequence,
-                        reason,
-                    );
-                }
-            }
-            queue.push_back(frame);
-        }
-        let depth = queue.len();
-        drop(queue);
-        if let Some(depth) = self.observe_pending_inject_high_water(depth) {
-            self.record_input_queue_high_water("inject", "requeue", depth);
-        }
-        self.notify_input_inject_wake("retry_requeue");
-    }
-
     pub async fn requeue_pending_inject_input_frames_front(
         &self,
         frames: Vec<PendingInjectInputFrame>,
@@ -547,6 +508,7 @@ impl AppState {
             queue.push_front(frame);
         }
         let depth = queue.len();
+        let ready = pending_inject_head_ready(&queue, Instant::now());
         drop(queue);
 
         for (peer_id, sequence, reason) in dropped {
@@ -555,7 +517,9 @@ impl AppState {
         if let Some(depth) = self.observe_pending_inject_high_water(depth) {
             self.record_input_queue_high_water("inject", "requeue", depth);
         }
-        self.notify_input_inject_wake("retry_requeue");
+        if ready {
+            self.notify_input_inject_wake("retry_requeue");
+        }
     }
 
     pub async fn has_pending_inject_input_frames(&self) -> bool {
@@ -574,9 +538,8 @@ impl AppState {
             .pending_inject_frames
             .read()
             .await
-            .iter()
-            .filter_map(|frame| frame.next_retry_at)
-            .min()
+            .front()
+            .and_then(|frame| frame.next_retry_at)
     }
 
     fn observe_pending_inject_high_water(&self, depth: usize) -> Option<usize> {
@@ -829,8 +792,9 @@ impl AppState {
 
     pub async fn input_lock_runtime(&self) -> (bool, bool) {
         let active = *self.input.control.lock_active.read().await;
-        let supported = *self.input.control.lock_supported.read().await;
-        (active, supported)
+        let supported = *self.input.control.lock_supported.read().await
+            && (!self.input_broker.service_session_input() || self.input_broker.lock_supported());
+        (active && supported, supported)
     }
 
     pub async fn set_input_capture_backend_mode(&self, mode: &str) {
@@ -838,6 +802,17 @@ impl AppState {
     }
 
     pub async fn input_capture_backend_mode(&self) -> String {
+        // Service readiness is relay state, not a cache of the last capture
+        // pass. Reset and broker staleness must remain visible to tray preflight
+        // even when the runtime's backend mode has not changed since startup.
+        if self.input_broker.service_session_input() {
+            return if self.input_broker_route_active() {
+                INPUT_BROKER_BACKEND_MODE
+            } else {
+                SERVICE_SESSION_UNSUPPORTED_BACKEND_MODE
+            }
+            .to_string();
+        }
         self.input.control.capture_backend_mode.read().await.clone()
     }
 

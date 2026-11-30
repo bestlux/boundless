@@ -11,6 +11,31 @@ use std::path::PathBuf;
 
 const ARTIFACT_DIR: &str = "BOUNDLESS_UI_ARTIFACT_DIR";
 
+#[test]
+fn session_display_status_distinguishes_policy_from_native_acknowledgment() {
+    for (state, active, expected) in [
+        ("awaiting_ack", false, "Waiting for Windows to acknowledge the display request."),
+        ("active", true, "Keep display on: Windows request applied in your desktop session."),
+        ("apply_failed", false, "Windows could not apply the display request; retrying."),
+    ] {
+        for light in [false, true] {
+            let mut snapshot = connected_snapshot();
+            snapshot.anti_idle_config.keep_display_on = true;
+            snapshot.anti_idle_status.enabled = true;
+            snapshot.anti_idle_status.active = true;
+            snapshot.anti_idle_status.display_required = true;
+            snapshot.anti_idle_status.display_active = active;
+            snapshot.anti_idle_status.display_state = state.to_string();
+            let mut harness = DashboardHarness::new(snapshot, Tab::Settings, [1100, 1800]);
+            if light { harness.context.set_visuals(egui::Visuals::light()); }
+            harness.settle();
+            harness.assert_text(expected);
+            assert!(harness.app.task_runner.recorded_commands().is_empty());
+            harness.save_if_requested(&format!("session_display_{state}_{}", if light { "light" } else { "dark" }));
+        }
+    }
+}
+
 struct DashboardHarness {
     app: DashboardApp,
     context: egui::Context,
@@ -473,6 +498,109 @@ fn dashboard_product_fixtures_render_offscreen() {
 }
 
 #[test]
+fn administrator_control_is_visible_and_only_reports_cleanup_when_blocked() {
+    use platform_windows::elevated_input::{InputInjectorReason, InputInjectorSignatureTrust, InputInjectorState};
+
+    for (state, fallback_safe, cleanup_required, expect_active, expect_blocked) in [
+        (InputInjectorState::ReadyPendingIdle, true, false, true, false),
+        (InputInjectorState::Active, false, false, true, false),
+        (InputInjectorState::Unavailable, false, true, false, true),
+        (InputInjectorState::Off, true, false, false, false),
+    ] {
+        let mut snapshot = connected_snapshot();
+        snapshot.input_runtime.capture_backend_mode = "user_session_broker".to_string();
+        snapshot.input_runtime.lock_supported = true;
+        let mut harness = DashboardHarness::new(snapshot, Tab::Settings, [1100, 1800]);
+        let (commands, receiver) = std::sync::mpsc::channel();
+        harness.app.elevated_input_controller = Some(ElevatedInputController {
+            inner: std::sync::Arc::new(ElevatedInputControllerInner {
+                commands,
+                status: std::sync::Arc::new(std::sync::Mutex::new(ElevatedInputControllerStatus {
+                    state,
+                    reason: if state == InputInjectorState::Off {
+                        InputInjectorReason::ParentExited
+                    } else {
+                        InputInjectorReason::None
+                    },
+                    signature_trust: InputInjectorSignatureTrust::UnsignedDogfood,
+                    direct_fallback_safe: fallback_safe,
+                    direct_recovery_cleanup_required: cleanup_required,
+                    ..ElevatedInputControllerStatus::default()
+                })),
+                worker: std::sync::Mutex::new(None),
+                worker_done: std::sync::Mutex::new(None),
+                environment: ElevatedInputEnvironment {
+                    direct_lane_available: || panic!("dashboard fixture must not probe helper ownership"),
+                    num_lock_state: || panic!("dashboard fixture must not probe Num Lock"),
+                    saved_consent: || panic!("dashboard fixture must not probe saved consent"),
+                },
+            }),
+        });
+        harness.settle();
+        harness.assert_text("Administrator app control");
+        harness.assert_text("Enable administrator-app control");
+        assert_eq!(harness.text.iter().any(|(text, _)| text.contains("Unsigned dogfood helper active")), expect_active);
+        assert_eq!(harness.text.iter().any(|(text, _)| text.contains("Direct input fallback is blocked")), expect_blocked);
+        if state == InputInjectorState::Off {
+            harness.assert_text("Pause input, then Resume input on Home");
+        }
+        assert!(receiver.try_recv().is_err(), "rendering must not request elevation or shutdown");
+        harness.save_if_requested(&format!("administrator_control_{}", platform_windows::elevated_input::state_name(state)));
+    }
+}
+
+#[test]
+fn saved_administrator_choice_is_visible_and_can_be_revoked_while_restoring() {
+    use platform_windows::elevated_input::InputInjectorState;
+
+    for (name, state, resuming) in [
+        ("restoring", InputInjectorState::Off, true),
+        ("ready", InputInjectorState::ReadyPendingIdle, false),
+        ("unavailable", InputInjectorState::Unavailable, false),
+    ] {
+        for light in [false, true] {
+            let mut snapshot = connected_snapshot();
+            snapshot.input_runtime.capture_backend_mode = "user_session_broker".to_string();
+            snapshot.input_runtime.lock_supported = true;
+            let mut harness = DashboardHarness::new(snapshot, Tab::Settings, [1100, 1800]);
+            if light {
+                harness.context.set_visuals(egui::Visuals::light());
+            }
+            let (commands, receiver) = std::sync::mpsc::channel();
+            harness.app.elevated_input_controller = Some(ElevatedInputController {
+                inner: std::sync::Arc::new(ElevatedInputControllerInner {
+                    commands,
+                    status: std::sync::Arc::new(std::sync::Mutex::new(ElevatedInputControllerStatus {
+                        state,
+                        persistent_enabled: true,
+                        resuming,
+                        ..ElevatedInputControllerStatus::default()
+                    })),
+                    worker: std::sync::Mutex::new(None),
+                    worker_done: std::sync::Mutex::new(None),
+                    environment: ElevatedInputEnvironment {
+                        direct_lane_available: || panic!("dashboard fixture must not probe helper ownership"),
+                        num_lock_state: || panic!("dashboard fixture must not probe Num Lock"),
+                        saved_consent: || panic!("dashboard fixture must not probe saved consent"),
+                    },
+                }),
+            });
+            harness.settle();
+            harness.assert_text(if resuming {
+                "Restoring administrator-app control from your saved choice"
+            } else {
+                "Administrator-app control is enabled for future sign-ins"
+            });
+            assert!(receiver.try_recv().is_err(), "rendering must not request elevation");
+            harness.save_if_requested(&format!("administrator_saved_{name}_{}", if light { "light" } else { "dark" }));
+            harness.click("Disable administrator-app control");
+            assert!(matches!(receiver.try_recv(), Ok(ElevatedInputControllerCommand::Revoke)));
+            assert!(receiver.try_recv().is_err(), "one click must request revocation exactly once");
+        }
+    }
+}
+
+#[test]
 fn dashboard_navigation_works_through_real_pointer_input() {
     let mut harness = DashboardHarness::new(connected_snapshot(), Tab::Status, [1100, 800]);
     for (label, expected_tab) in [
@@ -489,6 +617,26 @@ fn dashboard_navigation_works_through_real_pointer_input() {
         );
     }
     assert!(harness.app.task_runner.recorded_commands().is_empty());
+}
+
+#[test]
+fn mouse_without_borders_warning_remains_visible_and_clears_after_exit() {
+    for (name, light) in [("input_conflict_dark", false), ("input_conflict_light", true)] {
+        let mut harness = DashboardHarness::new(connected_snapshot(), Tab::Status, [800, 600]);
+        if light {
+            harness.context.set_visuals(egui::Visuals::light());
+        }
+        harness.app.apply_app_msg(AppMsg::InputConflictUpdated(Ok(true)));
+        harness.settle();
+        harness.assert_text("Mouse Without Borders is also running");
+        harness.save_if_requested(name);
+        harness.click("Sharing");
+        harness.assert_text("Mouse Without Borders is also running");
+        harness.app.apply_app_msg(AppMsg::InputConflictUpdated(Ok(false)));
+        harness.settle();
+        assert!(!harness.text.iter().any(|(text, _)| text.contains("Mouse Without Borders is also running")));
+        assert!(harness.app.task_runner.recorded_commands().is_empty());
+    }
 }
 
 #[test]

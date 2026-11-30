@@ -19,7 +19,10 @@ use {
     },
     tokio::net::windows::named_pipe::NamedPipeClient,
     tonic::{codegen::Service, transport::Uri},
-    windows_sys::Win32::{Foundation::HANDLE, System::Pipes::GetNamedPipeServerProcessId},
+    windows_sys::Win32::{
+        Foundation::HANDLE,
+        System::Pipes::{GetNamedPipeServerProcessId, GetNamedPipeServerSessionId},
+    },
 };
 
 pub fn default_endpoint() -> String {
@@ -69,6 +72,25 @@ pub async fn channel_to_named_pipe_server(
                 "failed to connect to named pipe endpoint {endpoint} owned by process {expected_server_process_id}"
             )
         })
+}
+
+/// Service channel additionally requires a session-zero server. Callers obtain
+/// the expected PID from authenticated SCM configuration/status. Session zero
+/// prevents an ordinary desktop pipe squatter from winning a stale PID reuse.
+#[cfg(windows)]
+pub async fn channel_to_named_pipe_service(
+    endpoint: &str,
+    expected_service_process_id: u32,
+) -> Result<Channel> {
+    let pipe_path =
+        parse_npipe_endpoint(endpoint)?.context("expected a local service named pipe")?;
+    let mut connector =
+        NamedPipeConnector::with_expected_server(pipe_path, expected_service_process_id);
+    connector.expected_server_session_id = Some(0);
+    Endpoint::from_static("http://[::]:50051")
+        .connect_with_connector(connector)
+        .await
+        .context("connect to the authenticated session-zero service pipe")
 }
 
 #[cfg(not(windows))]
@@ -137,6 +159,7 @@ async fn connect_named_pipe(endpoint: &str, pipe_path: String) -> Result<Channel
 struct NamedPipeConnector {
     pipe_path: String,
     expected_server_process_id: Option<u32>,
+    expected_server_session_id: Option<u32>,
 }
 
 #[cfg(windows)]
@@ -145,6 +168,7 @@ impl NamedPipeConnector {
         Self {
             pipe_path,
             expected_server_process_id: None,
+            expected_server_session_id: None,
         }
     }
 
@@ -152,6 +176,7 @@ impl NamedPipeConnector {
         Self {
             pipe_path,
             expected_server_process_id: Some(process_id),
+            expected_server_session_id: None,
         }
     }
 }
@@ -169,14 +194,33 @@ impl Service<Uri> for NamedPipeConnector {
     fn call(&mut self, _req: Uri) -> Self::Future {
         let pipe_path = self.pipe_path.clone();
         let expected_server_process_id = self.expected_server_process_id;
+        let expected_server_session_id = self.expected_server_session_id;
         Box::pin(async move {
             let client = open_named_pipe_with_retry(pipe_path).await?;
             if let Some(expected) = expected_server_process_id {
                 verify_named_pipe_server_process(&client, expected)?;
             }
+            if let Some(expected) = expected_server_session_id {
+                verify_named_pipe_server_session(&client, expected)?;
+            }
             Ok(TokioIo::new(client))
         })
     }
+}
+
+#[cfg(windows)]
+fn verify_named_pipe_server_session(client: &NamedPipeClient, expected: u32) -> io::Result<()> {
+    let mut actual = u32::MAX;
+    if unsafe { GetNamedPipeServerSessionId(client.as_raw_handle() as HANDLE, &mut actual) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if actual != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "named-pipe server session mismatch",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -246,6 +290,36 @@ fn is_pipe_busy_error(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_pipe_cannot_impersonate_a_service_even_with_matching_pid() {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let path = format!(
+            r"\\.\pipe\boundless-service-session-test-{}",
+            std::process::id()
+        );
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&path)
+            .unwrap();
+        let client = open_client_pipe(&path).unwrap();
+        server.connect().await.unwrap();
+        verify_named_pipe_server_process(&client, std::process::id()).unwrap();
+        let mut actual = u32::MAX;
+        assert_ne!(
+            unsafe { GetNamedPipeServerSessionId(client.as_raw_handle() as HANDLE, &mut actual) },
+            0
+        );
+        verify_named_pipe_server_session(&client, actual).unwrap();
+        let rejected = if actual == 0 { 1 } else { 0 };
+        assert_eq!(
+            verify_named_pipe_server_session(&client, rejected)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 
     #[test]
     fn parse_npipe_endpoint_accepts_pipe_name() {

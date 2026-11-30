@@ -7,14 +7,14 @@ use app_services::{
         ClipboardBrokerExchangeCommand, DiagnosticsDumpCommand, DiagnosticsDumpReply,
         FeatureSetCommand, FileTransferActionCommand, HotkeySetCommand, HotkeyTriggerCommand,
         ImportTrustBundleCommand, InputBrokerAttachCommand, InputBrokerDetachCommand,
-        InputBrokerExchangeCommand, InputCaptureTargetCommand, InputCaptureTargetReply,
-        InputOwnerCommand, InputOwnerReply, LayoutReply, LayoutSetCommand, NearbyJoinStartCommand,
-        NearbyJoinStatusCommand, NearbyPairingDecisionCommand, NearbyRequestCodeCommand,
-        NearbySubmitCodeCommand, OperationReply, PairJoinCommand, PairJoinReply, PairingCodeReply,
-        PairingCodeRequest, RemovePeerCommand, RotateTrustCommand, SafeResetCommand,
-        SendClipboardImageCommand, SendClipboardTextCommand, SendFileCommand, SendInputKeyCommand,
-        SendInputMoveCommand, SetAntiIdleConfigCommand, SetFileTransferConfigCommand,
-        SetInputHandoffConfigCommand,
+        InputBrokerExchangeCommand, InputBrokerReadyCommand, InputCaptureTargetCommand,
+        InputCaptureTargetReply, InputOwnerCommand, InputOwnerReply, LayoutReply, LayoutSetCommand,
+        NearbyJoinStartCommand, NearbyJoinStatusCommand, NearbyPairingDecisionCommand,
+        NearbyRequestCodeCommand, NearbySubmitCodeCommand, OperationReply, PairJoinCommand,
+        PairJoinReply, PairingCodeReply, PairingCodeRequest, RemovePeerCommand, RotateTrustCommand,
+        SafeResetCommand, SendClipboardImageCommand, SendClipboardTextCommand, SendFileCommand,
+        SendInputKeyCommand, SendInputMoveCommand, SetAntiIdleConfigCommand,
+        SetFileTransferConfigCommand, SetInputHandoffConfigCommand,
     },
     diagnostics::{
         DiagnosticExportOptions, ServiceDiagnosticSnapshot, build_online_bundle,
@@ -64,6 +64,20 @@ pub fn shared_control_plane_app(state: AppState) -> SharedControlPlaneApp {
 
 #[async_trait]
 impl ControlPlaneApp for DaemonControlPlaneApp {
+    async fn exchange_shell_file_broker(
+        &self,
+        verified_client: Option<app_services::commands::VerifiedControlClient>,
+        broker_token: String,
+        exchange: app_services::shell_files::ShellFileExchange,
+    ) -> Result<app_services::shell_files::ShellFileExchangeReply> {
+        self.state
+            .exchange_shell_file_broker(
+                broker_client_identity(verified_client),
+                &broker_token,
+                exchange,
+            )
+            .await
+    }
     async fn paired_test_consent(
         &self,
         peer_id: String,
@@ -174,6 +188,21 @@ impl ControlPlaneApp for DaemonControlPlaneApp {
         Ok(build_anti_idle_config_snapshot(
             self.state.anti_idle_config().await,
         ))
+    }
+
+    async fn exchange_session_display(
+        &self,
+        command: app_services::commands::SessionDisplayExchangeCommand,
+    ) -> Result<app_services::queries::SessionDisplayExchangeSnapshot> {
+        Ok(self
+            .state
+            .exchange_session_display(
+                broker_client_identity(command.verified_client),
+                &command.broker_token,
+                command.applied_generation,
+                command.applied,
+            )
+            .await)
     }
 
     async fn anti_idle_status(&self) -> Result<AntiIdleStatusSnapshot> {
@@ -613,6 +642,20 @@ impl ControlPlaneApp for DaemonControlPlaneApp {
         })
     }
 
+    async fn wait_input_broker_ready(
+        &self,
+        command: InputBrokerReadyCommand,
+    ) -> Result<Option<u64>> {
+        Ok(self
+            .state
+            .wait_input_broker_ready(
+                broker_client_identity(command.verified_client),
+                &command.broker_token,
+                command.after_generation,
+            )
+            .await)
+    }
+
     async fn exchange_input_broker(
         &self,
         command: InputBrokerExchangeCommand,
@@ -624,6 +667,7 @@ impl ControlPlaneApp for DaemonControlPlaneApp {
                 &command.broker_token,
                 crate::state::InputBrokerExchangeObservations {
                     captured_events: command.captured_events,
+                    observed_local_activity: command.observed_local_activity,
                     cursor: command.cursor,
                     virtual_bounds: command.virtual_bounds,
                     escape_unlock_count: command.escape_unlock_count,
@@ -689,7 +733,10 @@ impl ControlPlaneApp for DaemonControlPlaneApp {
                         hash: report.hash,
                         applied: report.applied,
                         message: report.message,
+                        replaced_sequence: report.replaced_sequence,
+                        applied_sequence: report.applied_sequence,
                     }),
+                command.local_read_status,
             )
             .await;
 
@@ -1048,6 +1095,8 @@ fn build_anti_idle_status_snapshot(
         enabled: runtime.enabled,
         active: runtime.active,
         display_required: runtime.display_required,
+        display_active: runtime.display_active,
+        display_state: runtime.display_state.to_string(),
         reason: runtime.reason.as_str().to_string(),
     }
 }
@@ -1121,6 +1170,8 @@ fn build_clipboard_runtime_snapshot(
 ) -> ClipboardRuntimeSnapshot {
     ClipboardRuntimeSnapshot {
         backend_mode: bundle.clipboard_backend_mode.clone(),
+        last_status: bundle.clipboard_last_status.clone(),
+        last_reason: bundle.clipboard_last_reason.clone(),
     }
 }
 

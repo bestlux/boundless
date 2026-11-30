@@ -107,14 +107,12 @@ impl InputCaptureBackend for BrokerRelayCaptureBackend {
     }
 }
 
-#[cfg(not(windows))]
 impl InputBackend for NoopInputBackend {
     fn apply(&mut self, _event: &InputEvent) -> Result<()> {
         Ok(())
     }
 }
 
-#[cfg(not(windows))]
 impl InputCaptureBackend for NoopCaptureBackend {
     fn drain_release_events(&mut self) -> Vec<InputEvent> {
         Vec::new()

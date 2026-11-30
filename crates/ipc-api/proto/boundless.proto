@@ -135,6 +135,23 @@ message AntiIdleStatusReply {
   bool active = 3;
   bool display_required = 4;
   string reason = 5;
+  // Desired display policy and acknowledged native application are distinct.
+  bool display_active = 6;
+  string display_state = 7;
+}
+
+// Local pipe only; uses the current verified input broker attachment.
+message SessionDisplayExchangeRequest {
+  string broker_token = 1;
+  uint64 applied_generation = 2;
+  bool applied = 3;
+}
+
+message SessionDisplayExchangeReply {
+  bool accepted = 1;
+  uint64 generation = 2;
+  bool display_required = 3;
+  uint32 lease_ms = 4;
 }
 
 message AntiIdleSetRequest {
@@ -210,6 +227,8 @@ message InputRuntimeStatusReply {
 
 message ClipboardRuntimeStatusReply {
   string backend_mode = 1;
+  string last_status = 2;
+  string last_reason = 3;
 }
 
 message HotkeySetRequest {
@@ -463,6 +482,19 @@ message InputBrokerAttachReply {
   string message = 3;
   uint32 protocol_revision = 4;
   string delivery_epoch = 5;
+  bool receiver_wake_supported = 6;
+}
+
+// A readiness hint for this attachment. Only the ordinary exchange can
+// authorize, deliver or acknowledge input. Older trays can keep polling.
+message InputBrokerReadyRequest {
+  string broker_token = 1;
+  uint64 after_generation = 2;
+}
+
+message InputBrokerReadyReply {
+  // An unchanged generation means the bounded wait timed out.
+  uint64 generation = 1;
 }
 
 message InputBrokerExchangeRequest {
@@ -497,6 +529,9 @@ message InputBrokerExchangeRequest {
   uint64 failed_inject_batch_id = 29;
   // Keeps the user-session clipboard attachment live without input authority.
   bool input_paused = 30;
+  // Physical input was observed before capture filtering; contains no key data.
+  // Injection reports and paused clipboard-only exchanges are not activity.
+  bool observed_local_activity = 31;
 }
 
 message InputBrokerInjectFrame {
@@ -612,6 +647,7 @@ message ClipboardBrokerPayload {
   oneof payload {
     string text = 1;
     bytes image_bmp = 2;
+    bytes image_png = 3;
   }
 }
 
@@ -620,6 +656,8 @@ message ClipboardBrokerApplyReport {
   string hash = 2;
   bool applied = 3;
   string message = 4;
+  optional uint64 replaced_sequence = 5;
+  optional uint64 applied_sequence = 6;
 }
 
 message ClipboardBrokerExchangeRequest {
@@ -628,6 +666,15 @@ message ClipboardBrokerExchangeRequest {
   ClipboardBrokerApplyReport apply_report = 3;
   bool local_sequence_valid = 4;
   uint64 local_sequence = 5;
+  ClipboardBrokerLocalReadStatus local_read_status = 6;
+}
+
+enum ClipboardBrokerLocalReadStatus {
+  CLIPBOARD_BROKER_LOCAL_READ_STATUS_NONE = 0;
+  CLIPBOARD_BROKER_LOCAL_READ_STATUS_INVALID_IMAGE = 1;
+  CLIPBOARD_BROKER_LOCAL_READ_STATUS_ENCODED_IMAGE_TOO_LARGE = 2;
+  CLIPBOARD_BROKER_LOCAL_READ_STATUS_IMAGE_DIMENSIONS_TOO_LARGE = 3;
+  CLIPBOARD_BROKER_LOCAL_READ_STATUS_TEXT_TOO_LARGE = 4;
 }
 
 enum ClipboardBrokerLocalPayloadDisposition {
@@ -669,6 +716,7 @@ service DaemonService {
 }
 
 service ControlPlaneService {
+  rpc ExchangeShellFileBroker(ShellFileBrokerRequest) returns (ShellFileBrokerReply);
   rpc PairedTestConsent(PairedTestConsentRequest) returns (PairedTestJsonReply);
   rpc GetPairedTestConsent(Empty) returns (PairedTestJsonReply);
   rpc RunPairedTest(PairedTestRunRequest) returns (PairedTestJsonReply);
@@ -686,6 +734,7 @@ service ControlPlaneService {
   rpc SetFeature(FeatureSetRequest) returns (OperationReply);
   rpc GetAntiIdleConfig(Empty) returns (AntiIdleConfigReply);
   rpc GetAntiIdleStatus(Empty) returns (AntiIdleStatusReply);
+  rpc ExchangeSessionDisplay(SessionDisplayExchangeRequest) returns (SessionDisplayExchangeReply);
   rpc SetAntiIdleConfig(AntiIdleSetRequest) returns (OperationReply);
   rpc GetFileTransferConfig(Empty) returns (FileTransferConfigReply);
   rpc SetFileTransferConfig(FileTransferSetRequest) returns (OperationReply);
@@ -719,9 +768,19 @@ service ControlPlaneService {
   rpc ApproveNearbyPairingRequest(NearbyPairingDecisionRequest) returns (OperationReply);
   rpc RejectNearbyPairingRequest(NearbyPairingDecisionRequest) returns (OperationReply);
   rpc AttachInputBroker(InputBrokerAttachRequest) returns (InputBrokerAttachReply);
+  rpc WaitInputBrokerReady(InputBrokerReadyRequest) returns (InputBrokerReadyReply);
   rpc ExchangeInputBroker(InputBrokerExchangeRequest) returns (InputBrokerExchangeReply);
   rpc ExchangeClipboardBroker(ClipboardBrokerExchangeRequest) returns (ClipboardBrokerExchangeReply);
   rpc DetachInputBroker(InputBrokerDetachRequest) returns (OperationReply);
+}
+
+// Path-bearing requests are admitted only for the authenticated attached user broker.
+message ShellFileBrokerRequest {
+  string broker_token = 1;
+  string exchange_json = 2;
+}
+message ShellFileBrokerReply {
+  string exchange_json = 1;
 }
 
 // Stable schema-versioned JSON DTOs live in app-services::paired_testing.
@@ -744,6 +803,21 @@ service InputInjectorService {
   rpc Apply(InputInjectorApplyRequest) returns (InputInjectorApplyReply);
   rpc Heartbeat(InputInjectorHeartbeatRequest) returns (InputInjectorControlReply);
   rpc ReleaseAndShutdown(InputInjectorReleaseAndShutdownRequest) returns (InputInjectorControlReply);
+}
+
+// Installed-service-only local setup/resume surface. The actual input remains
+// on the per-launch injector pipe; no executable, token, or user is supplied.
+message AdminInputStatusReply { bool enabled = 1; }
+message AdminInputResumeReply {
+  uint32 process_id = 1;
+  string endpoint = 2;
+  string launch_nonce = 3;
+  InputInjectorSignatureTrust signature_trust = 4;
+}
+service AdminInputService {
+  rpc GetStatus(Empty) returns (AdminInputStatusReply);
+  rpc Resume(Empty) returns (AdminInputResumeReply);
+  rpc Disable(Empty) returns (AdminInputStatusReply);
 }
 
 service PairingService {

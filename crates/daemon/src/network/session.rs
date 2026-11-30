@@ -171,7 +171,7 @@ impl SessionRuntime {
             direction: "incoming".to_string(),
             kind: "clipboard_image_superseded".to_string(),
             peer_id: peer_id.to_string(),
-            detail: format!("payload_type=bmp disposition=superseded reason={successor}"),
+            detail: format!("payload_type=image disposition=superseded reason={successor}"),
             size_bytes: 0,
         });
     }
@@ -573,6 +573,9 @@ impl SessionRuntime {
             WireMessage::ClipboardText { machine_id, text } => {
                 if machine_id == session.peer_id {
                     self.retire_inbound_clipboard_images(state, &session.peer_id, "clipboard_text");
+                    state
+                        .supersede_shell_clipboard_receipts(&session.peer_id)
+                        .await;
                 }
                 handle_clipboard_text_message(
                     state,
@@ -585,6 +588,9 @@ impl SessionRuntime {
             }
             WireMessage::ClipboardImage { machine_id, data } => {
                 if machine_id == session.peer_id {
+                    state
+                        .supersede_shell_clipboard_receipts(&session.peer_id)
+                        .await;
                     self.retire_inbound_clipboard_images(
                         state,
                         &session.peer_id,
@@ -607,6 +613,11 @@ impl SessionRuntime {
                 hash_hex,
                 ..
             } => {
+                if machine_id == session.peer_id {
+                    state
+                        .supersede_shell_clipboard_receipts(&session.peer_id)
+                        .await;
+                }
                 let credit_transfer_id = transfer_id.clone();
                 let accepted = handle_clipboard_image_start(
                     state,
@@ -685,11 +696,86 @@ impl SessionRuntime {
                     transfer_id,
                     file_name,
                     total_bytes,
+                    false,
                     &mut self.inbound_transfers,
                     writer,
                     &mut self.write_frame_buffer,
                 )
                 .await?;
+            }
+            WireMessage::ShellFileStart {
+                machine_id,
+                transfer_id,
+                file_name,
+                total_bytes,
+                drag,
+            } => {
+                if machine_id == session.peer_id {
+                    if !drag {
+                        self.retire_inbound_clipboard_images(state, &session.peer_id, "shell_file");
+                        state
+                            .supersede_remote_clipboard_with_shell(&session.peer_id)
+                            .await;
+                    }
+                    if state
+                        .admit_shell_file_receipt(&session.peer_id, &transfer_id, drag)
+                        .await
+                        .is_ok()
+                    {
+                        handle_file_start(
+                            state,
+                            &session.peer_id,
+                            session.remote_peer_id(),
+                            machine_id,
+                            transfer_id,
+                            file_name,
+                            total_bytes,
+                            drag,
+                            &mut self.inbound_transfers,
+                            writer,
+                            &mut self.write_frame_buffer,
+                        )
+                        .await?;
+                    } else {
+                        super::inbound::send_file_transfer_rejected(
+                            writer,
+                            &mut self.write_frame_buffer,
+                            &transfer_id,
+                            "shell_receive_unavailable",
+                        )
+                        .await?;
+                        state
+                            .record_incoming_file_transfer_failed(
+                                transfer_id,
+                                session.peer_id.clone(),
+                                file_name,
+                                total_bytes,
+                                "shell_receive_unavailable".into(),
+                            )
+                            .await;
+                    }
+                }
+            }
+            WireMessage::ShellDragControl { transfer_id, phase } => {
+                if phase == core_protocol::ShellDragPhase::Cancel
+                    && let Some(transfer) = self.inbound_transfers.remove(&transfer_id)
+                {
+                    discard_inbound_transfer(transfer).await;
+                    state
+                        .mark_file_transfer_cancelled(&transfer_id, "shell_drag_cancelled")
+                        .await;
+                }
+                state
+                    .receive_shell_drag_control(&session.peer_id, &transfer_id, phase)
+                    .await;
+            }
+            WireMessage::ShellFileReceiptResult {
+                transfer_id,
+                result,
+            } => {
+                state
+                    .receive_shell_file_receipt_result(&session.peer_id, &transfer_id, result)
+                    .await;
             }
             WireMessage::FileChunk { transfer_id, data } => {
                 handle_file_chunk(

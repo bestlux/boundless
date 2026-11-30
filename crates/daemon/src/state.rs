@@ -21,8 +21,8 @@ use tokio::sync::{Mutex, RwLock, watch};
 use tracing::info;
 
 use core_clipboard::{
-    BmpValidationError, ClipboardPayload, ClipboardPolicy, ClipboardPolicyError, payload_hash_hex,
-    validate_bmp_payload, validate_payload,
+    BmpValidationError, ClipboardPayload, ClipboardPolicy, ClipboardPolicyError,
+    ImageValidationError, payload_hash_hex, validate_image_payload, validate_payload,
 };
 use core_discovery::parse_manual_target;
 use core_input::{
@@ -81,6 +81,8 @@ mod pairing_ops;
 mod pairing_state;
 mod peer_ops;
 mod routing_helpers;
+mod session_display;
+mod shell_file_ops;
 mod transfer_center_ops;
 mod transport_ops;
 pub(crate) use transport_ops::TransportSessionRegistrationGuard;
@@ -151,6 +153,7 @@ pub struct PendingInjectInputFrame {
 }
 
 struct OutboundFileTransfer {
+    shell_delivery: Option<app_services::shell_files::ShellFileDelivery>,
     peer_id: String,
     file_name: String,
     source_path: PathBuf,
@@ -263,6 +266,8 @@ pub(crate) struct ControlPlaneSnapshotBundle {
     pub(crate) input_handoff_config: InputHandoffConfig,
     pub(crate) input_capture_backend_mode: String,
     pub(crate) clipboard_backend_mode: String,
+    pub(crate) clipboard_last_status: String,
+    pub(crate) clipboard_last_reason: String,
     pub(crate) pending_inject_frames: usize,
     pub(crate) pending_inject_high_water: usize,
     pub(crate) elevated_injector_state: String,
@@ -334,6 +339,7 @@ pub struct AppState {
     outbound_file_transfers: Arc<RwLock<HashMap<String, OutboundFileTransfer>>>,
     outbound_file_handle_slots: Arc<tokio::sync::Semaphore>,
     file_transfer_records: Arc<RwLock<VecDeque<FileTransferRecord>>>,
+    shell_files: Arc<Mutex<shell_file_ops::ShellFileState>>,
     security_paths: Arc<SecurityPaths>,
     identity: Arc<DeviceIdentity>,
     device_fingerprint: Arc<String>,

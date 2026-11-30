@@ -56,6 +56,10 @@ impl AppState {
                     .and_then(|target| active_input_capture_target_from_config(&config, target))
             };
 
+        let (clipboard_last_status, clipboard_last_reason) = {
+            let sync = self.clipboard.sync.read().await;
+            (sync.last_status.clone(), sync.last_reason.clone())
+        };
         ControlPlaneSnapshotBundle {
             config,
             peers,
@@ -76,6 +80,8 @@ impl AppState {
             input_handoff_config,
             input_capture_backend_mode,
             clipboard_backend_mode: clipboard_backend_mode.to_string(),
+            clipboard_last_status,
+            clipboard_last_reason,
             pending_inject_frames,
             pending_inject_high_water,
             elevated_injector_state: elevated_injector_status.state,

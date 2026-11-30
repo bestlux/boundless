@@ -3,6 +3,7 @@ use super::*;
 pub(super) enum AppMsg {
     SnapshotUpdated(Box<UiSnapshot>),
     SnapshotError(String),
+    InputConflictUpdated(std::result::Result<bool, ()>),
     PairingChallenge {
         attempt_id: u64,
         challenge: PairingChallengeState,
@@ -61,6 +62,7 @@ pub(super) struct DashboardApp {
     pub(super) snapshot: UiSnapshot,
     pub(super) task_runner: DashboardTaskRunner,
     pub(super) snapshot_error: Option<String>,
+    pub(super) input_conflict: std::result::Result<bool, ()>,
     pub(super) pending_peer_removal: Option<String>,
     pub(super) support_status: Option<String>,
     pub(super) input_pause_requested: bool,
@@ -146,7 +148,7 @@ impl DashboardApp {
         // eframe has created winit's event loop before invoking the app
         // creator. Registering Raw Input here ensures the input broker is the
         // final owner after winit's generic mouse registration.
-        let elevated_input_controller = ElevatedInputController::start()?;
+        let elevated_input_controller = ElevatedInputController::start_for_endpoint(app_ctx.endpoint.clone())?;
         let input_broker_supervisor = spawn_input_broker_supervisor(
             app_ctx.endpoint.clone(),
             elevated_input_controller.clone(),
@@ -185,6 +187,9 @@ impl DashboardApp {
         )?;
 
         DashboardTaskRunner::spawn_snapshot_watch(app_ctx.clone(), tx.clone(), cc.egui_ctx.clone());
+        DashboardTaskRunner::spawn_input_conflict_watch(
+            tx.clone(), cc.egui_ctx.clone(), exit_requested_signal.clone(),
+        );
 
         let menu_ctx = cc.egui_ctx.clone();
         let menu_exit_requested = exit_requested_signal.clone();
@@ -227,6 +232,7 @@ impl DashboardApp {
             snapshot: UiSnapshot::default(),
             task_runner: DashboardTaskRunner::new(),
             snapshot_error: None,
+            input_conflict: Ok(false),
             pending_peer_removal: None,
             support_status: None,
             input_pause_requested: false,
@@ -366,6 +372,7 @@ impl DashboardApp {
 
     pub(super) fn apply_app_msg(&mut self, msg: AppMsg) {
         match msg {
+            AppMsg::InputConflictUpdated(status) => self.input_conflict = status,
             AppMsg::SnapshotUpdated(snap) => {
                 let snap = *snap;
                 let receive_dir = snap.file_transfer_config.receive_dir.clone();
@@ -418,9 +425,11 @@ impl DashboardApp {
                 self.snapshot
                     .features
                     .insert("share_input".to_string(), enabled);
-                self.input_pause_requested = !enabled;
-                if enabled && let Some(supervisor) = &self._input_broker_supervisor {
-                    supervisor.pause_control().resume();
+                let resumed = !enabled || self._input_broker_supervisor.as_ref()
+                    .is_none_or(|supervisor| supervisor.pause_control().resume_if_ready());
+                self.input_pause_requested = !enabled || !resumed;
+                if !resumed {
+                    self.push_toast("Input cleanup changed before Resume completed. Input remains paused; try Resume again.".to_string(), true);
                 }
             }
             AppMsg::InputSharingFailed(error) => {

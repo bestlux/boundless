@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tokio::time;
@@ -34,6 +34,8 @@ async fn run(state: AppState) -> Result<()> {
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
     let mut last_flags = u32::MAX;
+    let mut failed_flags = None;
+    let mut retry_at = None;
     loop {
         let wake_notified = wake.notified();
         tokio::pin!(wake_notified);
@@ -49,8 +51,28 @@ async fn run(state: AppState) -> Result<()> {
 
         let runtime = state.reconcile_anti_idle_runtime().await;
         if runtime.desired_execution_state_flags != last_flags {
-            worker.apply(runtime.desired_execution_state_flags)?;
-            last_flags = runtime.desired_execution_state_flags;
+            let flags = runtime.desired_execution_state_flags;
+            if failed_flags == Some(flags)
+                && retry_at.is_some_and(|retry_at| Instant::now() < retry_at)
+            {
+                continue;
+            }
+            match worker.apply(flags).await {
+                Ok(()) => {
+                    last_flags = flags;
+                    failed_flags = None;
+                    retry_at = None;
+                }
+                Err(error) => {
+                    if failed_flags != Some(flags) {
+                        warn!(flags, error = ?error, "anti-idle power assertion failed; retrying");
+                    }
+                    failed_flags = Some(flags);
+                    retry_at = Some(Instant::now() + ANTI_IDLE_SAFETY_TICK);
+                    continue;
+                }
+            }
         }
+        state.publish_anti_idle_runtime(runtime).await;
     }
 }

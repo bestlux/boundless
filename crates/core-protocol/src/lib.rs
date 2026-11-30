@@ -6,7 +6,7 @@ use thiserror::Error;
 pub const PROTOCOL_NAME: &str = "boundless";
 pub const PROTOCOL_CURRENT: ProtocolVersion = ProtocolVersion {
     major: 4,
-    minor: 5,
+    minor: 6,
     patch: 0,
 };
 pub const MAX_WIRE_PAYLOAD_BYTES: usize = 256 * 1024;
@@ -144,6 +144,40 @@ pub enum WireMessage {
         metadata_json: String,
         session_id: u64,
     },
+    /// Uses the bounded ordinary file stream. No source or destination path is sent.
+    ShellFileStart {
+        machine_id: String,
+        transfer_id: String,
+        file_name: String,
+        total_bytes: u64,
+        drag: bool,
+    },
+    ShellDragControl {
+        transfer_id: String,
+        phase: ShellDragPhase,
+    },
+    ShellFileReceiptResult {
+        transfer_id: String,
+        result: ShellFileReceiptResult,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShellFileReceiptResult {
+    Ready,
+    NewerClipboardPreserved,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShellDragPhase {
+    Ready,
+    Start,
+    Drop,
+    Cancel,
+    Completed,
+    Alive,
+    Running,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

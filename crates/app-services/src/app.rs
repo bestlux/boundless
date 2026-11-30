@@ -28,6 +28,21 @@ use crate::{
 
 #[async_trait]
 pub trait ControlPlaneApp: Send + Sync {
+    async fn exchange_session_display(
+        &self,
+        _command: crate::commands::SessionDisplayExchangeCommand,
+    ) -> Result<crate::queries::SessionDisplayExchangeSnapshot> {
+        anyhow::bail!("session display broker unavailable")
+    }
+
+    async fn exchange_shell_file_broker(
+        &self,
+        _verified_client: Option<crate::commands::VerifiedControlClient>,
+        _broker_token: String,
+        _exchange: crate::shell_files::ShellFileExchange,
+    ) -> Result<crate::shell_files::ShellFileExchangeReply> {
+        anyhow::bail!("shell file broker unavailable")
+    }
     async fn paired_test_consent(
         &self,
         _peer_id: String,
@@ -117,6 +132,10 @@ pub trait ControlPlaneApp: Send + Sync {
         &self,
         command: InputBrokerAttachCommand,
     ) -> Result<InputBrokerAttachSnapshot>;
+    async fn wait_input_broker_ready(
+        &self,
+        command: crate::commands::InputBrokerReadyCommand,
+    ) -> Result<Option<u64>>;
     async fn exchange_input_broker(
         &self,
         command: InputBrokerExchangeCommand,

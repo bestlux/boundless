@@ -13,6 +13,7 @@ pub(super) fn test_app() -> DashboardApp {
         snapshot: UiSnapshot::default(),
         task_runner: DashboardTaskRunner::recording(),
         snapshot_error: None,
+        input_conflict: Ok(false),
         pending_peer_removal: None,
         support_status: None,
         input_pause_requested: false,
@@ -146,6 +147,8 @@ pub(super) fn sample_first_run_snapshot() -> UiSnapshot {
             enabled: true,
             active: false,
             display_required: false,
+            display_active: false,
+            display_state: "off".to_string(),
             reason: "none".to_string(),
         },
         file_transfer_config: UiFileTransferConfig {
@@ -174,6 +177,7 @@ pub(super) fn sample_first_run_snapshot() -> UiSnapshot {
         },
         clipboard_runtime: UiClipboardRuntime {
             backend_mode: "direct".to_string(),
+            ..Default::default()
         },
     }
 }

@@ -26,12 +26,14 @@ pub struct InputBrokerExchangeOutcome {
     pub held_input_authorized: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ClipboardBrokerApplyReport {
     pub source_peer_id: String,
     pub hash: String,
     pub applied: bool,
     pub message: String,
+    pub replaced_sequence: Option<u64>,
+    pub applied_sequence: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -54,6 +56,7 @@ pub enum ClipboardBrokerLocalPayloadDisposition {
 #[derive(Debug, Clone, Default)]
 pub struct InputBrokerExchangeObservations {
     pub captured_events: Vec<InputEvent>,
+    pub observed_local_activity: bool,
     pub cursor: Option<(i32, i32)>,
     pub virtual_bounds: Option<(i32, i32, i32, i32)>,
     pub escape_unlock_count: u32,
@@ -89,7 +92,7 @@ pub struct InputBrokerClientIdentity {
 }
 
 impl InputBrokerClientIdentity {
-    fn process_identity(&self) -> Option<InputBrokerProcessIdentity> {
+    pub(super) fn process_identity(&self) -> Option<InputBrokerProcessIdentity> {
         let process_id = self.process_id.filter(|pid| *pid != 0)?;
         let creation_time = self.process_creation_time.filter(|time| *time != 0)?;
         Some(InputBrokerProcessIdentity {
@@ -102,6 +105,14 @@ impl InputBrokerClientIdentity {
 }
 
 impl AppState {
+    #[cfg(windows)]
+    pub fn authorizes_admin_input_resume(
+        &self,
+        client: &ipc_api::client_identity::ControlClientIdentity,
+    ) -> bool {
+        self.input_broker.authorizes_admin_input_resume(client)
+    }
+
     pub(crate) fn input_broker_relay(&self) -> Arc<InputBrokerRelay> {
         self.input_broker.clone()
     }
@@ -127,6 +138,9 @@ impl AppState {
 
     pub(crate) fn clipboard_backend_mode(&self) -> &'static str {
         if !self.clipboard_uses_broker() {
+            if crate::clipboard::memory_clipboard_requested() {
+                return "memory";
+            }
             return CLIPBOARD_DIRECT_BACKEND_MODE;
         }
         if self.input_broker.is_attached_fresh(Instant::now()) {
@@ -140,7 +154,7 @@ impl AppState {
     /// against the transport-verified caller identity. Admin/SYSTEM callers
     /// keep pipe access for diagnostics, but only interactive-session clients
     /// of the configured allowed user pass this gate.
-    fn input_broker_client_rejection(
+    pub(super) fn input_broker_client_rejection(
         &self,
         verified_client: &Option<InputBrokerClientIdentity>,
     ) -> Option<&'static str> {
@@ -528,6 +542,7 @@ impl AppState {
         local_payload: Option<ClipboardPayload>,
         local_sequence: Option<u64>,
         apply_report: Option<ClipboardBrokerApplyReport>,
+        local_read_status: core_clipboard::ClipboardReadRejection,
     ) -> ClipboardBrokerExchangeOutcome {
         if let Some(reason) = self.input_broker_client_rejection(&verified_client) {
             self.record_input_broker_rejection("clipboard_exchange", reason)
@@ -556,6 +571,20 @@ impl AppState {
             };
         }
 
+        let _observation = self.clipboard.observation.lock().await;
+        if local_read_status != core_clipboard::ClipboardReadRejection::None {
+            self.set_clipboard_status("rejected", local_read_status.reason())
+                .await;
+            self.record_transport_event(TransportEventRecord {
+                timestamp: Utc::now(),
+                direction: "local".to_string(),
+                kind: "clipboard_local_read_rejected".to_string(),
+                peer_id: "none".to_string(),
+                detail: format!("disposition=rejected reason={}", local_read_status.reason()),
+                size_bytes: 0,
+            });
+        }
+
         if let Some(report) = apply_report {
             let matched = self
                 .report_broker_remote_clipboard_apply(
@@ -563,6 +592,7 @@ impl AppState {
                     &report.hash,
                     report.applied,
                     &report.message,
+                    report.replaced_sequence.zip(report.applied_sequence),
                 )
                 .await;
             if !matched {
@@ -578,12 +608,26 @@ impl AppState {
                     size_bytes: 0,
                 });
             }
+        } else {
+            self.discard_unreported_retired_clipboard_apply().await;
         }
 
+        let obsolete_local = if let Some(sequence) = local_sequence {
+            self.input_broker
+                .local_clipboard_sequence_is_obsolete(sequence)
+                || !self.shell_source_sequence_is_current(sequence).await
+        } else {
+            false
+        };
         let mut message = String::new();
         let (local_payload_disposition, local_update_supersedes_remote) =
             match (local_payload, local_sequence) {
                 (None, _) => (ClipboardBrokerLocalPayloadDisposition::NotSubmitted, false),
+                (Some(_), Some(_)) if obsolete_local => {
+                    // A shell-file copy can finish its observation while an
+                    // older image is still decoding on the desktop worker.
+                    (ClipboardBrokerLocalPayloadDisposition::Accepted, false)
+                }
                 (Some(_), None) => {
                     message =
                         "clipboard broker local payload rejected: sequence missing".to_string();
@@ -606,6 +650,8 @@ impl AppState {
                     }
                     Err(error) => {
                         let disposition = classify_clipboard_local_payload_error(&error);
+                        self.set_clipboard_status("rejected", "policy_or_validation")
+                            .await;
                         message = format!("clipboard broker local payload rejected: {error:#}");
                         let reason = match disposition {
                             ClipboardBrokerLocalPayloadDisposition::DeterministicRejected => {
@@ -660,6 +706,18 @@ impl AppState {
         }
     }
 
+    pub async fn wait_input_broker_ready(
+        &self,
+        verified_client: Option<InputBrokerClientIdentity>,
+        broker_token: &str,
+        after_generation: u64,
+    ) -> Option<u64> {
+        let process = verified_client?.process_identity()?;
+        self.input_broker
+            .wait_input_ready(&process, broker_token, after_generation)
+            .await
+    }
+
     pub async fn exchange_input_broker(
         &self,
         verified_client: Option<InputBrokerClientIdentity>,
@@ -691,6 +749,9 @@ impl AppState {
                     .to_string(),
                 ..Default::default()
             };
+        }
+        if observations.observed_local_activity && !observations.input_paused {
+            self.note_real_local_input_activity().await;
         }
         if let Some(status) = self.input_broker.observe_elevated_injector_status(
             &observations.elevated_injector_state,
@@ -1054,6 +1115,7 @@ fn classify_clipboard_local_payload_error(
 ) -> ClipboardBrokerLocalPayloadDisposition {
     if error.downcast_ref::<ClipboardPolicyError>().is_some()
         || error.downcast_ref::<BmpValidationError>().is_some()
+        || error.downcast_ref::<ImageValidationError>().is_some()
     {
         ClipboardBrokerLocalPayloadDisposition::DeterministicRejected
     } else {

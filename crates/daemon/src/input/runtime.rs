@@ -155,6 +155,14 @@ pub(super) async fn drain_pending_inject_frames(
     state: &AppState,
     backend: &mut dyn InputBackend,
 ) -> InjectDrainOutcome {
+    drain_pending_inject_frames_with_clock(state, backend, Instant::now).await
+}
+
+pub(super) async fn drain_pending_inject_frames_with_clock(
+    state: &AppState,
+    backend: &mut dyn InputBackend,
+    clock: impl Fn() -> Instant,
+) -> InjectDrainOutcome {
     let frames = state
         .dequeue_pending_inject_input_frames_up_to(INPUT_INJECT_MAX_FRAMES_PER_WAKE)
         .await;
@@ -162,14 +170,13 @@ pub(super) async fn drain_pending_inject_frames(
         return InjectDrainOutcome::default();
     }
 
-    let started = std::time::Instant::now();
+    let started = clock();
     let mut deferred_frames = Vec::new();
-    let mut preserve_deferred_front = false;
     let mut processed = 0usize;
     let mut remaining = frames.into_iter();
     while let Some(mut frame) = remaining.next() {
         if processed >= INPUT_INJECT_MAX_FRAMES_PER_WAKE
-            || started.elapsed() >= INPUT_INJECT_WORK_QUANTUM
+            || clock().duration_since(started) >= INPUT_INJECT_WORK_QUANTUM
         {
             deferred_frames.push(frame);
             deferred_frames.extend(remaining);
@@ -192,13 +199,9 @@ pub(super) async fn drain_pending_inject_frames(
             continue;
         }
 
-        if frame
-            .next_retry_at
-            .is_some_and(|next| std::time::Instant::now() < next)
-        {
+        if frame.next_retry_at.is_some_and(|next| clock() < next) {
             deferred_frames.push(frame);
             deferred_frames.extend(remaining);
-            preserve_deferred_front = true;
             break;
         }
 
@@ -284,8 +287,7 @@ pub(super) async fn drain_pending_inject_frames(
                 let backoff_ms = (INPUT_INJECT_RETRY_BASE_BACKOFF_MS
                     .saturating_mul(1u64 << exponent))
                 .min(INPUT_INJECT_RETRY_MAX_BACKOFF_MS);
-                frame.next_retry_at =
-                    Some(std::time::Instant::now() + Duration::from_millis(backoff_ms));
+                frame.next_retry_at = Some(clock() + Duration::from_millis(backoff_ms));
                 state
                     .record_input_inject_retry_scheduled(
                         &frame.peer_id,
@@ -298,26 +300,19 @@ pub(super) async fn drain_pending_inject_frames(
                     .await;
                 deferred_frames.push(frame);
                 deferred_frames.extend(remaining);
-                preserve_deferred_front = true;
                 break;
             }
         }
         processed += 1;
     }
 
-    if !deferred_frames.is_empty() {
-        if preserve_deferred_front {
-            state
-                .requeue_pending_inject_input_frames_front(deferred_frames)
-                .await;
-        } else {
-            state
-                .requeue_pending_inject_input_frames_back(deferred_frames)
-                .await;
-        }
-    }
+    // This suffix predates anything still queued or received during the drain,
+    // whether we yielded for the work budget or a retry deadline.
+    state
+        .requeue_pending_inject_input_frames_front(deferred_frames)
+        .await;
 
-    let now = std::time::Instant::now();
+    let now = clock();
     let continue_immediately = state.has_pending_inject_input_frames().await
         && state
             .next_pending_inject_retry_at()

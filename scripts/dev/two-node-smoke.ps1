@@ -357,19 +357,37 @@ function New-BmpBytes {
     return $bytes
 }
 
-function New-BmpFile {
+function New-PngFile {
     param(
         [string]$Path,
         [int]$Width,
         [int]$Height,
         [byte]$Blue = 0x00,
         [byte]$Green = 0x00,
-        [byte]$Red = 0xFF
+        [byte]$Red = 0xFF,
+        [switch]$Noise
     )
 
     $bytes = New-BmpBytes -Width $Width -Height $Height -Blue $Blue -Green $Green -Red $Red
-    [System.IO.File]::WriteAllBytes($Path, $bytes)
-    return $bytes.Length
+    if ($Noise) {
+        $pixels = [byte[]]::new($bytes.Length - 54)
+        [System.Random]::new(42).NextBytes($pixels)
+        [System.Array]::Copy($pixels, 0, $bytes, 54, $pixels.Length)
+    }
+    Add-Type -AssemblyName System.Drawing
+    $stream = [System.IO.MemoryStream]::new($bytes, $false)
+    $bitmap = $null
+    try {
+        $bitmap = [System.Drawing.Image]::FromStream($stream)
+        $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+    }
+    finally {
+        if ($null -ne $bitmap) { $bitmap.Dispose() }
+        $stream.Dispose()
+    }
+    # PNG bytes are preserved on the wire. BMP diagnostics normalize to PNG,
+    # so their source byte count is not a valid transport expectation.
+    return (Get-Item -LiteralPath $Path).Length
 }
 
 try {
@@ -416,6 +434,18 @@ try {
 
     Wait-ForDaemon -Endpoint $node1Endpoint -Seconds $TimeoutSeconds -Process $node1 -StdErrPath $node1Err
     Wait-ForDaemon -Endpoint $node2Endpoint -Seconds $TimeoutSeconds -Process $node2 -StdErrPath $node2Err
+
+    foreach ($fixtureEndpoint in @($node1Endpoint, $node2Endpoint)) {
+        $clipboardStatus = Invoke-CliChecked -Endpoint $fixtureEndpoint -CommandArgs @("ui", "snapshot")
+        $clipboardSnapshot = ($clipboardStatus -join "`n") | ConvertFrom-Json
+        if ($clipboardSnapshot.clipboard_runtime.backend_mode -ne 'memory') {
+            throw "Smoke daemon did not activate its isolated clipboard backend"
+        }
+        $inputStatus = Invoke-CliChecked -Endpoint $fixtureEndpoint -CommandArgs @("input", "status")
+        if (($inputStatus -join "`n") -notmatch 'capture_backend_mode=noop') {
+            throw "Smoke daemon did not activate its isolated input backend"
+        }
+    }
 
     Write-Host "[smoke] exporting trust bundles"
     Invoke-CliChecked -Endpoint $node1Endpoint -CommandArgs @("pair", "export-trust", "--output", $bundle1) | Out-Host
@@ -497,8 +527,8 @@ try {
     Wait-ForTransportEvent -Endpoint $node1Endpoint -Pattern "direction=outgoing kind=clipboard_text peer_id=$node1PeerId" -Seconds $TimeoutSeconds
     Wait-ForTransportEvent -Endpoint $node2Endpoint -Pattern "direction=incoming kind=clipboard_text peer_id=$node2PeerId" -Seconds $TimeoutSeconds
 
-    $sampleImage = Join-Path $runRoot "sample-clipboard.bmp"
-    $sampleImageBytes = New-BmpFile -Path $sampleImage -Width 1 -Height 1 -Red 0xFF
+    $sampleImage = Join-Path $runRoot "sample-clipboard.png"
+    $sampleImageBytes = New-PngFile -Path $sampleImage -Width 1 -Height 1 -Red 0xFF
 
     Write-Host "[smoke] sending clipboard image payload from node1 to node2"
     $sampleImagePattern = "direction=incoming kind=clipboard_image peer_id=$node2PeerId size_bytes=$sampleImageBytes"
@@ -506,8 +536,11 @@ try {
     Wait-ForTransportEvent -Endpoint $node1Endpoint -Pattern "direction=outgoing kind=clipboard_image peer_id=$node1PeerId size_bytes=$sampleImageBytes" -Seconds $TimeoutSeconds
 
     if ($ExtendedCoverage) {
-        $chunkedImage = Join-Path $runRoot "chunked-clipboard.bmp"
-        $chunkedImageBytes = New-BmpFile -Path $chunkedImage -Width 512 -Height 256 -Blue 0x44 -Green 0x22 -Red 0xAA
+        $chunkedImage = Join-Path $runRoot "chunked-clipboard.png"
+        $chunkedImageBytes = New-PngFile -Path $chunkedImage -Width 512 -Height 256 -Noise
+        if ($chunkedImageBytes -le 8192) {
+            throw "Chunked clipboard fixture must exceed the inline frame limit"
+        }
 
         Write-Host "[smoke] sending oversized clipboard image payload from node1 to node2"
         $chunkedImagePattern = "direction=incoming kind=clipboard_image peer_id=$node2PeerId size_bytes=$chunkedImageBytes"
@@ -559,11 +592,11 @@ try {
         "direction=incoming kind=clipboard_text peer_id=$node2PeerId size_bytes=$postReconnectClipboardBytes"
     $reconnectTextCountBeforeSend =
         Get-TransportEventMatchCount -Endpoint $node2Endpoint -Pattern $reconnectTextPattern
-    $reconnectImage = Join-Path $runRoot "reconnect-clipboard.bmp"
+    $reconnectImage = Join-Path $runRoot "reconnect-clipboard.png"
     # The large-image path is covered by the opt-in extended smoke step above.
     # Keep reconnect focused on delivery after reconnect, which is the contract
     # the required CI gate needs to enforce reliably.
-    $reconnectImageBytes = New-BmpFile -Path $reconnectImage -Width 32 -Height 32 -Blue 0x11 -Green 0x88 -Red 0x33
+    $reconnectImageBytes = New-PngFile -Path $reconnectImage -Width 32 -Height 32 -Blue 0x11 -Green 0x88 -Red 0x33
     Invoke-CliChecked -Endpoint $node1Endpoint -CommandArgs @("transport", "send-text", $node1PeerId, $postReconnectClipboardText) | Out-Host
 
     Wait-ForTransportEventCount `

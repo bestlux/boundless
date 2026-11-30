@@ -195,6 +195,11 @@ function Start-DaemonProcess {
 
     Assert-SmokeHarnessInitialized
     $startProcessCommand = Get-Command Start-Process
+    # Every fixture daemon has a private clipboard. Never read or replace the
+    # user's Windows clipboard, including when the smoke run fails midway.
+    $Environment = if ($null -eq $Environment) { @{} } else { $Environment.Clone() }
+    $Environment["BOUNDLESS_CLIPBOARD_BACKEND"] = "memory"
+    $Environment["BOUNDLESS_INPUT_BACKEND"] = "noop"
     if ($startProcessCommand.Parameters.ContainsKey("Environment")) {
         return Start-Process -FilePath $script:SmokeHarnessDaemonExe -ArgumentList @("--bind", $Bind, "--api-transport", $ApiTransport, "--network-port", "$NetworkPort") -PassThru -WindowStyle Hidden -RedirectStandardOutput $StdOutPath -RedirectStandardError $StdErrPath -Environment $Environment
     }

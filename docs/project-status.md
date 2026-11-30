@@ -4,12 +4,12 @@ Current context for implementers and release reviewers. Use the [docs index](REA
 
 ## Release Baseline
 
-- Baseline source: `9bad1b5c36e31aa81f8764e72fed66785f85c05a`, release 5.0.16, dated 2026-07-15 in [CHANGELOG.md](../CHANGELOG.md).
+- **5.2.4 is the Windows daily-use baseline.** Both PCs on the maintainer's desk ran the private receiver-wake package. The maintainer reported smooth cursor movement and a noticeable improvement over the prior build. Use this build for future comparisons. [Package and measurements](validation/receiver-wake-2026-11-30.md) · [Release history](../CHANGELOG.md)
 - Read the current candidate version from the workspace and Windows package manifests, and identify downloaded builds by their release tag and checksums. A source branch is not evidence of an installed version.
 - Boundless remains pre-release software. A published numeric release is not a qualified public Windows product or full Mouse Without Borders parity.
-- The active peer-test protocol work targets wire 4.5 and is incompatible with 4.4; both peers must use compatible builds. This does not change the historical 5.0.16 release artifact.
+- The desktop workflow work targets wire 4.6 and is incompatible with 4.5 and older peers; both PCs must use matching builds. This does not change historical release artifacts.
 - Configuration schema 7 moves historical default transport/pairing ports to TCP 16100/16200, with an exact backup before migrating supported old configs. Schema 6 already stopped persisting live connection/last-seen observations. Rollback requires the private pre-upgrade state and compatible old peers; see [migration guidance](user/migration.md).
-- No new publication, installed-app change, or physical two-PC validation is implied by this status update.
+- Comparative input-to-screen timings, directional handoff and emergency escape scores, and long-session reliability remain open. [Two-PC test card](validation/receiver-wake-two-pc.txt)
 
 ## Support Posture
 
@@ -29,9 +29,11 @@ Ordinary elevated-application input has an explicit helper/capability boundary. 
 
 The locally validated hardening candidate implements bounded logs, per-peer retry/session ownership and duplex progress, user-authorized file I/O, verified input process lifetime, a smaller truthful tray flow with local pause, peer-approved transport testing, and evidence/release-policy accuracy. These are targeted refactors of the existing Rust architecture.
 
+The active [desktop workflow implementation](plans/2026-09-06-desktop-workflows.md) builds on the privately installed 5.1.1 input-recovery code. It covers compressed image clipboard, interactive-session display leases, persistent local administrator-input consent, one-file Explorer copy/paste, cross-edge native dragging, and a Mouse Without Borders conflict warning. The [dated verification record](validation/desktop-workflows-2026-09-06.md) separates automated implementation evidence from the physical two-PC checks still required.
+
 The Windows qualification ZIP includes the matching MSI, install helper, launcher, and checksums. Its helper archives recognized legacy per-user installs while preserving private state; moving from per-user mode to the service requires pairing again. See [installation guidance](user/quickstart.md).
 
-The [dated verification record](validation/windows-hardening-2026-09-04.md) identifies implementation `5fa97d8`, 773 passing workspace tests, the three review rounds, optimized local benchmarks and the built unsigned MSI. The candidate has not been installed or physically qualified. The remaining outcome and acceptance list lives in [the backlog](backlog.md), rather than a duplicated completion table here.
+The [September hardening record](validation/windows-hardening-2026-09-04.md) covers the earlier `5fa97d8` candidate, its 773 passing workspace tests, three review rounds, optimized local benchmarks and unsigned MSI. See [the backlog](backlog.md) for outstanding acceptance work.
 
 ## Canonical Release Flow
 
@@ -52,7 +54,7 @@ The smallest applicable checks remain the preferred development loop. Rust behav
 | Elevation | Ordinary same-user elevated windows need the exact supported capability and installed evidence; secure desktops, other sessions, and alternate-admin control remain unsupported. |
 | Installer | The fixed-SID helper contract remains. Plain-MSI replacement and runtime desktop-user authorization are future work; current installed upgrade/repair/uninstall claims require matching evidence. |
 | Topology and displays | Four-PC, mixed-DPI, and multi-display runtime qualification remains open. The validator's four-remote-peers-plus-local limit is only a configuration capability. |
-| File product flow | Default-deny/global trusted-peer opt-in is not per-peer consent. Explorer copy/paste and public drag/drop claims remain incomplete or deferred. |
+| File product flow | One-file Explorer copy/paste and cross-edge drag have candidate implementations awaiting physical app qualification. Folders, multiple files and network paths remain unsupported; trusted-peer receipt opt-in is global rather than per peer. |
 | Peer testing | A passing bounded, peer-approved test demonstrates measured transport behavior only; it cannot prove physical capture/injection, clipboard integration, or full product readiness. |
 | Performance and UX | Local real-sink, input-stage, duplex, paired-TLS, and warmed egui-frame measurements exist. Actual Windows release-build idle CPU/private bytes, connect/handoff/recovery, contention, frame CPU, and logging baselines/regression budgets remain required. No competitor speed advantage is proven. |
 

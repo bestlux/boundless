@@ -93,6 +93,25 @@ if (-not (Test-Path -LiteralPath $packageWxs)) {
     throw "WiX package source was not found: $packageWxs"
 }
 $packageWxsText = Get-Content -LiteralPath $packageWxs -Raw
+[xml]$adminConsentPackage = $packageWxsText
+$adminConsentNamespaces = [System.Xml.XmlNamespaceManager]::new($adminConsentPackage.NameTable)
+$adminConsentNamespaces.AddNamespace('w', 'http://wixtoolset.org/schemas/v4/wxs')
+$adminConsentData = @{}
+$adminConsentCells = $adminConsentPackage.SelectNodes('//w:CustomTable[@Id="Wix4RemoveRegistryKeyEx"]/w:Row[w:Data[@Column="RemoveRegistryKeyEx" and @Value="RemoveAdministratorInputConsent"]]/w:Data', $adminConsentNamespaces)
+foreach ($cell in $adminConsentCells) { $adminConsentData.Add($cell.Column, $cell.Value) }
+if ($adminConsentData['Component_'] -cne 'BoundlessInputInjectorPayloadComponent' -or
+    $adminConsentData['Root'] -ne '2' -or $adminConsentData['Key'] -cne 'SOFTWARE\Boundless\AdministratorInput' -or
+    $adminConsentData['InstallMode'] -ne '2' -or $adminConsentData['Condition'] -cne 'REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE') {
+    throw 'Administrator input consent cleanup must target only the machine consent key on full uninstall outside an upgrade.'
+}
+$adminConsentAction = $adminConsentPackage.SelectSingleNode('//w:CustomAction[@Id="ScheduleAdministratorInputConsentRemoval"]', $adminConsentNamespaces)
+$adminConsentSequence = $adminConsentPackage.SelectSingleNode('//w:InstallExecuteSequence/w:Custom[@Action="ScheduleAdministratorInputConsentRemoval"]', $adminConsentNamespaces)
+if ($null -eq $adminConsentAction -or $null -eq $adminConsentSequence -or
+    $adminConsentAction.BinaryRef -cne 'Wix4UtilCA_X64' -or $adminConsentAction.DllEntry -cne 'WixRemoveRegistryKeysEx' -or
+    $adminConsentAction.Execute -cne 'immediate' -or $adminConsentAction.Return -cne 'check' -or
+    $adminConsentSequence.Before -cne 'RemoveRegistryValues') {
+    throw 'Administrator input consent cleanup requires the checked WiX registry scheduler before MSI removes registry values.'
+}
 if ($packageWxsText -notmatch 'AllowSameVersionUpgrades="yes"') {
     throw "Package.wxs must allow same-version dogfood upgrades."
 }
@@ -446,6 +465,24 @@ if (
     $monitorCommandSource -notmatch '_MSIExecute'
 ) {
     throw "Tray quiescence monitoring must use direct token identity, heartbeat, and authoritative MSI-idle evidence."
+}
+$monitorLaunchSource = Get-PowerShellFunctionSource `
+    -Path $installScript `
+    -Name 'Start-BoundlessTrayQuiescenceMonitor'
+$workerBootstrapSource = Get-PowerShellFunctionSource `
+    -Path $installScript `
+    -Name 'New-BoundlessElevatedScriptBootstrap'
+if (
+    $monitorLaunchSource -notmatch '"-File"' -or
+    $monitorLaunchSource -match 'EncodedCommand' -or
+    $invokeMsiSource -notmatch 'New-BoundlessElevatedScriptBootstrap' -or
+    $invokeMsiSource -match 'EncodedCommand' -or
+    $workerBootstrapSource -notmatch 'Staged worker hash mismatch' -or
+    $workerBootstrapSource -notmatch 'Assert-BoundlessAdminOnlyAcl -Path \$root -RequireProtected \$true' -or
+    $workerBootstrapSource -match '&\s+\$SourcePath' -or
+    (Get-Content -LiteralPath $installScript -Raw) -match 'function ConvertTo-BoundlessCompressedEncodedCommand|IO\.Compression\.GZipStream'
+) {
+    throw "Worker launch must use inspectable scripts and copy/hash verification before executing privileged source."
 }
 $serviceStopSource = Get-PowerShellFunctionSource `
     -Path $installScript `

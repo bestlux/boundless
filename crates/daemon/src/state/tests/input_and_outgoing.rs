@@ -1025,7 +1025,7 @@ async fn front_requeue_never_evicts_retained_mixed_frames_from_a_full_queue() {
             )
         })
         .collect();
-    state.requeue_pending_inject_input_frames_back(newer).await;
+    state.requeue_pending_inject_input_frames_front(newer).await;
 
     state
         .requeue_pending_inject_input_frames_front(vec![
@@ -1818,7 +1818,7 @@ async fn transfer_center_incoming_progress_is_monotonic_and_keeps_final_path() {
             peer_id,
             "received.bin".to_string(),
             10,
-            final_path.clone(),
+            Some(final_path.clone()),
         )
         .await;
     state.mark_file_transfer_progress(&transfer_id, 6).await;

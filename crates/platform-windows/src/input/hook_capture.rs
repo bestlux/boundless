@@ -173,15 +173,22 @@ impl EscapeDetectorSource {
 #[derive(Debug)]
 struct EscapeDetectorState {
     source: EscapeDetectorSource,
-    gesture: HookRuntimeState,
+    raw_gesture: HookRuntimeState,
+    hook_gesture: HookRuntimeState,
 }
 
 impl EscapeDetectorState {
     fn new(source: EscapeDetectorSource) -> Self {
         Self {
             source,
-            gesture: HookRuntimeState::default(),
+            raw_gesture: HookRuntimeState::default(),
+            hook_gesture: HookRuntimeState::default(),
         }
+    }
+
+    fn reset_gestures(&mut self) {
+        self.raw_gesture = HookRuntimeState::default();
+        self.hook_gesture = HookRuntimeState::default();
     }
 }
 
@@ -193,7 +200,7 @@ struct KeyboardHookObservation {
 
 #[derive(Debug, Clone, Copy)]
 enum SafetyUnlockCause {
-    Escape,
+    Escape(EscapeDetectorSource),
     LeaseExpired,
     DetectorUnavailable,
 }
@@ -665,7 +672,7 @@ fn set_raw_keyboard_escape_enabled_for(runtime: &CaptureRuntimeCore, enabled: bo
         Ok(mut state) if state.source != next_source => {
             raw_input_lost = !enabled && state.source == EscapeDetectorSource::RawKeyboard;
             state.source = next_source;
-            state.gesture = HookRuntimeState::default();
+            state.reset_gestures();
             true
         }
         Ok(_) => false,
@@ -744,7 +751,7 @@ fn observe_raw_keyboard_hook_health(
     if !hook_observed && !runtime.keyboard_hook_degraded.swap(true, Ordering::AcqRel) {
         eprintln!("boundless_input_keyboard_hook state=degraded detector=raw_keyboard");
         warn!(
-            "low-level keyboard hook missed physical Control input; Raw Input remains authoritative for emergency unlock"
+            "low-level keyboard hook missed physical Control input; Raw Input still provides emergency unlock"
         );
     }
     fail_open_if_escape_detector_unavailable(runtime);
@@ -766,11 +773,23 @@ fn update_escape_state_for_key_at(
         return false;
     }
     let mut detector = match runtime.escape_detector_state.lock() {
-        Ok(state) if state.source == source => state,
-        Ok(_) => return false,
+        Ok(state) => state,
         Err(_) => return false,
     };
-    let state = &mut detector.gesture;
+    // Either physical input lane may complete an escape on its own. Raw Input
+    // registration is not proof that its message loop is delivering events;
+    // the hook that suppresses input must still be able to release that lock.
+    // Separate gesture states prevent duplicate copies or partial gestures
+    // from the two lanes from combining into a false double tap.
+    let state = match source {
+        EscapeDetectorSource::KeyboardHook => &mut detector.hook_gesture,
+        EscapeDetectorSource::RawKeyboard
+            if detector.source == EscapeDetectorSource::RawKeyboard =>
+        {
+            &mut detector.raw_gesture
+        }
+        EscapeDetectorSource::RawKeyboard => return false,
+    };
 
     if !is_control_virtual_key(vk_code) {
         if matches!(key_state, KeyState::Down) {
@@ -1017,7 +1036,7 @@ fn try_escape_unlock_for_key_from_source_at(
     {
         return false;
     }
-    force_unlock_for_arc(runtime, Some(SafetyUnlockCause::Escape))
+    force_unlock_for_arc(runtime, Some(SafetyUnlockCause::Escape(source)))
 }
 
 /// Releases the active hook lock synchronously without publishing a daemon
@@ -1053,7 +1072,7 @@ fn set_hook_lock_active_for_arc(core: &CaptureRuntimeCore, active: bool) -> Resu
             && !core.keyboard_hook_degraded.load(Ordering::Acquire));
     if active && !detector_available {
         core.lock_active.store(false, Ordering::Release);
-        state.gesture = HookRuntimeState::default();
+        state.reset_gestures();
         drop(state);
         if let Ok(mut lease) = core.lock_lease.lock() {
             lease.last_renewed_at = None;
@@ -1065,7 +1084,7 @@ fn set_hook_lock_active_for_arc(core: &CaptureRuntimeCore, active: bool) -> Resu
         // Unlock first: local input must fail open even if later cleanup state
         // is poisoned or otherwise unavailable.
         core.lock_active.store(false, Ordering::Release);
-        state.gesture = HookRuntimeState::default();
+        state.reset_gestures();
     }
     drop(state);
 
@@ -1126,7 +1145,7 @@ fn force_unlock_for_arc_with_hook(
     after_lock_release();
 
     if let Ok(mut state) = core.escape_detector_state.lock() {
-        state.gesture = HookRuntimeState::default();
+        state.reset_gestures();
     }
     if let Ok(mut state) = core.keyboard_state.lock() {
         state.capture_num_lock_on = core.actual_num_lock_state.is_on();
@@ -1136,11 +1155,9 @@ fn force_unlock_for_arc_with_hook(
     }
 
     match (cause, was_active) {
-        (Some(SafetyUnlockCause::Escape), true) => {
+        (Some(SafetyUnlockCause::Escape(source)), true) => {
             core.escape_unlock_pending.fetch_add(1, Ordering::AcqRel);
-            let detector = escape_detector_source(core)
-                .map(EscapeDetectorSource::label)
-                .unwrap_or("unavailable");
+            let detector = source.label();
             eprintln!("boundless_input_safety_unlock cause=escape detector={detector}");
         }
         (Some(SafetyUnlockCause::LeaseExpired), true) => {
@@ -2026,7 +2043,129 @@ mod tests {
     }
 
     #[test]
-    fn raw_keyboard_is_authoritative_and_hook_copies_do_not_double_count() {
+    fn keyboard_hook_unlocks_when_registered_raw_input_is_silent() {
+        for vk_code in [VK_LCONTROL_CODE, VK_RCONTROL_CODE] {
+            let core = test_runtime_core();
+            set_raw_keyboard_escape_enabled_for(&core, true);
+            core.lock_lease.lock().expect("lease").timeout = Some(Duration::from_secs(1));
+            set_hook_lock_active_for(&core, true).expect("lock");
+            let (event_tx, _event_rx) = mpsc::sync_channel(1);
+            event_tx
+                .send(HookCaptureEvent::MouseDelta { dx: 1, dy: 0 })
+                .expect("fill event queue");
+            *core.event_tx.lock().expect("event sender") = Some(event_tx);
+            let start = Instant::now();
+            let window = Duration::from_millis(800);
+
+            for (state, offset_ms) in [
+                (KeyState::Down, 0),
+                (KeyState::Up, 20),
+                (KeyState::Down, 200),
+            ] {
+                let now = start + Duration::from_millis(offset_ms);
+                // Local IPC can stay healthy while the peer or the raw-input
+                // message lane is unavailable. Neither the renewed lease nor
+                // the full capture queue may disable a physical hook escape.
+                assert!(renew_hook_lock_lease_for(&core, now));
+                assert!(!try_escape_unlock_for_key_from_source_at(
+                    &core,
+                    EscapeDetectorSource::KeyboardHook,
+                    vk_code,
+                    state,
+                    now,
+                    window,
+                ));
+            }
+            assert!(try_escape_unlock_for_key_from_source_at(
+                &core,
+                EscapeDetectorSource::KeyboardHook,
+                vk_code,
+                KeyState::Up,
+                start + Duration::from_millis(220),
+                window,
+            ));
+            assert!(!core.lock_active.load(Ordering::Acquire));
+            assert_eq!(core.escape_unlock_pending.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[test]
+    fn raw_and_hook_partial_gestures_cannot_combine_into_escape() {
+        let core = test_runtime_core();
+        set_raw_keyboard_escape_enabled_for(&core, true);
+        set_hook_lock_active_for(&core, true).expect("lock");
+        let start = Instant::now();
+        let window = Duration::from_millis(800);
+
+        for (source, state, offset_ms) in [
+            (EscapeDetectorSource::KeyboardHook, KeyState::Down, 0),
+            (EscapeDetectorSource::KeyboardHook, KeyState::Up, 20),
+            (EscapeDetectorSource::RawKeyboard, KeyState::Down, 200),
+            (EscapeDetectorSource::RawKeyboard, KeyState::Up, 220),
+        ] {
+            assert!(!try_escape_unlock_for_key_from_source_at(
+                &core,
+                source,
+                VK_LCONTROL_CODE,
+                state,
+                start + Duration::from_millis(offset_ms),
+                window,
+            ));
+        }
+        assert!(core.lock_active.load(Ordering::Acquire));
+        assert_eq!(core.escape_unlock_pending.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn hook_escape_discards_raw_partial_gesture_before_next_capture() {
+        let core = test_runtime_core();
+        set_raw_keyboard_escape_enabled_for(&core, true);
+        set_hook_lock_active_for(&core, true).expect("lock");
+        let start = Instant::now();
+        let window = Duration::from_millis(800);
+
+        for (source, state, offset_ms) in [
+            (EscapeDetectorSource::KeyboardHook, KeyState::Down, 0),
+            (EscapeDetectorSource::RawKeyboard, KeyState::Down, 0),
+            (EscapeDetectorSource::KeyboardHook, KeyState::Up, 20),
+            (EscapeDetectorSource::RawKeyboard, KeyState::Up, 20),
+            (EscapeDetectorSource::KeyboardHook, KeyState::Down, 200),
+        ] {
+            assert!(!try_escape_unlock_for_key_from_source_at(
+                &core,
+                source,
+                VK_LCONTROL_CODE,
+                state,
+                start + Duration::from_millis(offset_ms),
+                window,
+            ));
+        }
+        assert!(try_escape_unlock_for_key_from_source_at(
+            &core,
+            EscapeDetectorSource::KeyboardHook,
+            VK_LCONTROL_CODE,
+            KeyState::Up,
+            start + Duration::from_millis(220),
+            window,
+        ));
+
+        set_hook_lock_active_for(&core, true).expect("next capture");
+        for (state, offset_ms) in [(KeyState::Down, 300), (KeyState::Up, 320)] {
+            assert!(!try_escape_unlock_for_key_from_source_at(
+                &core,
+                EscapeDetectorSource::RawKeyboard,
+                VK_LCONTROL_CODE,
+                state,
+                start + Duration::from_millis(offset_ms),
+                window,
+            ));
+        }
+        assert!(core.lock_active.load(Ordering::Acquire));
+        assert_eq!(core.escape_unlock_pending.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn raw_keyboard_and_hook_copies_do_not_double_count() {
         let core = test_runtime_core();
         set_hook_lock_active_for(&core, true).expect("lock");
         set_raw_keyboard_escape_enabled_for(&core, true);
@@ -2969,7 +3108,12 @@ mod tests {
             start + Duration::from_millis(220),
             window,
         ));
-        assert!(force_unlock_for_arc(&core, Some(SafetyUnlockCause::Escape)));
+        assert!(force_unlock_for_arc(
+            &core,
+            Some(SafetyUnlockCause::Escape(
+                EscapeDetectorSource::KeyboardHook
+            ))
+        ));
         assert!(!core.lock_active.load(Ordering::Acquire));
         assert_eq!(core.escape_unlock_pending.load(Ordering::Acquire), 1);
 
@@ -3144,7 +3288,12 @@ mod tests {
         let core = test_runtime_core();
         set_hook_lock_active_for(&core, true).expect("initial lock");
         let expected_generation = core.safety_unlock_generation.load(Ordering::SeqCst);
-        assert!(force_unlock_for_arc(&core, Some(SafetyUnlockCause::Escape)));
+        assert!(force_unlock_for_arc(
+            &core,
+            Some(SafetyUnlockCause::Escape(
+                EscapeDetectorSource::KeyboardHook
+            ))
+        ));
 
         assert!(
             !set_hook_lock_active_if_generation_for(&core, true, expected_generation, || {})
@@ -3182,7 +3331,12 @@ mod tests {
 
         assert!(
             !set_hook_lock_active_if_generation_for(&core, true, expected_generation, || {
-                assert!(force_unlock_for_arc(&core, Some(SafetyUnlockCause::Escape)));
+                assert!(force_unlock_for_arc(
+                    &core,
+                    Some(SafetyUnlockCause::Escape(
+                        EscapeDetectorSource::KeyboardHook
+                    ))
+                ));
             })
             .expect("guarded relock"),
             "an unlock racing after the store must win the post-store guard"
@@ -3198,7 +3352,9 @@ mod tests {
 
         assert!(force_unlock_for_arc_with_hook(
             &core,
-            Some(SafetyUnlockCause::Escape),
+            Some(SafetyUnlockCause::Escape(
+                EscapeDetectorSource::KeyboardHook
+            )),
             || {
                 assert!(
                     !set_hook_lock_active_if_generation_for(

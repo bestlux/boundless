@@ -1,5 +1,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod input_broker_wake;
+#[cfg(windows)]
+mod native_clipboard_job;
+#[cfg(windows)]
+mod session_display;
+
 #[cfg(not(windows))]
 fn main() {
     eprintln!("boundlesstray is currently supported on Windows only");
@@ -7,6 +14,9 @@ fn main() {
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
+    if platform_windows::shell_drag::run_helper_if_requested()? {
+        return Ok(());
+    }
     windows_app::run()
 }
 
@@ -131,6 +141,8 @@ mod windows_app {
         enabled: bool,
         active: bool,
         display_required: bool,
+        display_active: bool,
+        display_state: String,
         reason: String,
     }
 
@@ -183,6 +195,10 @@ mod windows_app {
     #[derive(Debug, Clone, Deserialize, Default)]
     struct UiClipboardRuntime {
         backend_mode: String,
+        #[serde(default)]
+        last_status: String,
+        #[serde(default)]
+        last_reason: String,
     }
 
     #[derive(Debug, Clone, Deserialize)]
@@ -300,8 +316,17 @@ mod windows_app {
     include!("dashboard.rs");
 
     include!("input_broker.rs");
+    include!("shell_file_broker.rs");
+    use crate::input_broker_wake::{BrokerReceiverWake, wait_for_input_broker_ready};
+    use crate::native_clipboard_job::NativeClipboardJob;
 
     include!("service_recovery.rs");
+
+    #[cfg(test)]
+    mod input_broker_wake_benchmark {
+        use super::*;
+        include!("input_broker_wake_benchmark.rs");
+    }
 
     #[cfg(test)]
     #[allow(dead_code)]
@@ -434,6 +459,8 @@ mod windows_app {
                             enabled: status.enabled,
                             active: status.active,
                             display_required: status.display_required,
+                            display_active: status.display_active,
+                            display_state: status.display_state,
                             reason: status.reason,
                         })
                         .unwrap_or_default(),
@@ -493,6 +520,8 @@ mod windows_app {
                         .clipboard_runtime
                         .map(|runtime| UiClipboardRuntime {
                             backend_mode: runtime.backend_mode,
+                            last_status: runtime.last_status,
+                            last_reason: runtime.last_reason,
                         })
                         .unwrap_or_default(),
                 })?;

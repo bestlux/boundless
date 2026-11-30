@@ -92,6 +92,7 @@ where
         .collect()
 }
 
+#[cfg(test)]
 pub(super) fn validate_bmp_payload(bytes: &[u8]) -> Result<()> {
     validate_bmp_bytes(bytes).map_err(anyhow::Error::from)
 }

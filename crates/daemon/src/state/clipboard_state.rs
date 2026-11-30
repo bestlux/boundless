@@ -14,7 +14,7 @@ pub struct PendingRemoteClipboardPayload {
 
 #[derive(Debug, Clone)]
 pub(super) struct ClipboardReplayState {
-    pub(super) payload: ClipboardPayload,
+    pub(super) payload: peer_transport::OutboundPayload,
     pub(super) hash: String,
     pub(super) source_peer_ids: HashSet<String>,
     pub(super) scheduled_peer_ids: HashSet<String>,
@@ -23,10 +23,15 @@ pub(super) struct ClipboardReplayState {
 
 #[derive(Debug, Default)]
 pub(super) struct ClipboardSyncState {
+    pub(super) last_status: String,
+    pub(super) last_reason: String,
     pub(super) last_observed_hash: Option<String>,
     pub(super) suppress_echo_hash: Option<String>,
     pub(super) pending_remote: VecDeque<PendingRemoteClipboardPayload>,
     pub(super) broker_inflight_remote: Option<PendingRemoteClipboardPayload>,
+    // At most one ordinary native write can already have left this broker.
+    // Keep only its identity after file supersession, until its receipt arrives.
+    pub(super) retired_broker_apply: Option<(String, String)>,
     pub(super) pending_replay: Option<ClipboardReplayState>,
     pub(super) obsolete_inflight_replay_hashes_by_peer: HashMap<String, HashSet<String>>,
 }
@@ -34,6 +39,8 @@ pub(super) struct ClipboardSyncState {
 #[derive(Debug, Default)]
 pub(super) struct ClipboardState {
     pub(super) sync: RwLock<ClipboardSyncState>,
+    // Serialize image/text and shell-file observations from the same desktop.
+    pub(super) observation: tokio::sync::Mutex<()>,
 }
 
 impl ClipboardState {

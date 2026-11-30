@@ -1,10 +1,11 @@
 [package]
 name = "peer-transport"
-version = "5.1.0"
+version = "5.2.4"
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+core-protocol = { path = "../core-protocol" }
 chrono.workspace = true
 core-clipboard = { path = "../core-clipboard" }
 core-input = { path = "../core-input" }

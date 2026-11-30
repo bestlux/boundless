@@ -17,7 +17,17 @@ pub struct AntiIdleStatusSnapshot {
     pub enabled: bool,
     pub active: bool,
     pub display_required: bool,
+    pub display_active: bool,
+    pub display_state: String,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionDisplayExchangeSnapshot {
+    pub accepted: bool,
+    pub generation: u64,
+    pub display_required: bool,
+    pub lease_ms: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +97,8 @@ fn default_elevated_injector_signature_trust() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipboardRuntimeSnapshot {
     pub backend_mode: String,
+    pub last_status: String,
+    pub last_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

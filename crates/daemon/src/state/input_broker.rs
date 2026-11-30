@@ -5,6 +5,7 @@ use std::{
 };
 
 use core_input::{InputEvent, KeySemantics, KeyState, MouseButton};
+use tokio::sync::watch;
 
 use super::PendingInjectInputFrame;
 
@@ -12,6 +13,7 @@ use super::PendingInjectInputFrame;
 /// the daemon treats it as gone and reports `service_session_unsupported`
 /// again. Fail-closed: silence means no interactive input path.
 pub(crate) const INPUT_BROKER_STALE_AFTER: Duration = Duration::from_secs(3);
+const INPUT_BROKER_READY_WAIT: Duration = Duration::from_millis(250);
 const MAX_BROKER_CAPTURED_EVENTS: usize = 4096;
 const MAX_PENDING_SAFETY_UNLOCKS_PER_CAUSE: u32 = 64;
 
@@ -161,6 +163,7 @@ struct InputBrokerRelayInner {
     input_paused: bool,
     allowed_user_sid: Option<String>,
     attachment: Option<InputBrokerAttachment>,
+    input_ready: Option<watch::Sender<u64>>,
     delivery_process: Option<InputBrokerProcessIdentity>,
     delivered_held_input: DeliveredHeldInput,
     recovery_releases: VecDeque<InputEvent>,
@@ -247,6 +250,7 @@ impl InputBrokerRelay {
         let mut inner = self.lock();
         inner.delivery_process = Some(attachment.process.clone());
         inner.attachment = Some(attachment);
+        inner.input_ready = (!inner.input_paused).then(|| watch::Sender::new(0));
         inner.last_exchange_at = Some(Instant::now());
         inner.captured_events.clear();
         inner.safety_unlock_pending = SafetyUnlockCounts::default();
@@ -286,6 +290,63 @@ impl InputBrokerRelay {
             .is_some_and(|attachment| &attachment.process == process)
     }
 
+    /// An arrival advances the attached tray's generation even between waits.
+    /// This signal is independent of the direct injector's single-consumer wake.
+    pub(crate) fn notify_input_ready(&self) {
+        let inner = self.lock();
+        if let Some(ready) = &inner.input_ready {
+            ready.send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+    }
+
+    fn ready_for<'a>(
+        inner: &'a InputBrokerRelayInner,
+        process: &InputBrokerProcessIdentity,
+        broker_token: &str,
+    ) -> Option<&'a watch::Sender<u64>> {
+        if process.session_id == 0
+            || inner.allowed_user_sid.as_ref() != Some(&process.user_sid)
+            || !Self::attachment_fresh(inner, Instant::now())
+            || !inner.attachment.as_ref().is_some_and(|attachment| {
+                &attachment.process == process && attachment.broker_token == broker_token
+            })
+        {
+            return None;
+        }
+        inner.input_ready.as_ref()
+    }
+
+    pub(crate) async fn wait_input_ready(
+        &self,
+        process: &InputBrokerProcessIdentity,
+        broker_token: &str,
+        after_generation: u64,
+    ) -> Option<u64> {
+        let mut receiver = {
+            let inner = self.lock();
+            let ready = Self::ready_for(&inner, process, broker_token)?;
+            if ready.receiver_count() != 0 {
+                return None;
+            }
+            ready.subscribe()
+        };
+        let observed = *receiver.borrow_and_update();
+        if observed == after_generation
+            && matches!(
+                tokio::time::timeout(INPUT_BROKER_READY_WAIT, receiver.changed()).await,
+                Ok(Err(_))
+            )
+        {
+            return None;
+        }
+        // Even a previously observed arrival is private to its fresh attachment.
+        // A pause followed by resume can rotate the channel under the same token.
+        let inner = self.lock();
+        let ready = Self::ready_for(&inner, process, broker_token)?;
+        receiver.has_changed().ok()?;
+        Some(*ready.borrow())
+    }
+
     /// Hard process replacement has no trustworthy delivery receipt. Preserve
     /// only a conservative release set; discard all uncertain interactive work.
     pub(crate) fn reset_replaced_process_delivery(&self) -> usize {
@@ -321,6 +382,10 @@ impl InputBrokerRelay {
 
     pub(crate) fn set_input_paused(&self, paused: bool) {
         let mut inner = self.lock();
+        if paused != inner.input_paused {
+            inner.input_ready =
+                (!paused && inner.attachment.is_some()).then(|| watch::Sender::new(0));
+        }
         inner.input_paused = paused;
         if paused {
             inner.desired_lock_active = false;
@@ -392,6 +457,7 @@ impl InputBrokerRelay {
         }
         Self::acknowledge_inject_batch_locked(&mut inner, acked_inject_batch_id)?;
         inner.attachment = None;
+        inner.input_ready = None;
         inner.last_exchange_at = None;
         inner.desired_lock_active = false;
         inner.reported_lock_active = false;
@@ -404,20 +470,25 @@ impl InputBrokerRelay {
         let mut inner = self.lock();
         let was_attached = inner.attachment.is_some();
         inner.attachment = None;
+        inner.input_ready = None;
         inner.last_exchange_at = None;
         inner.desired_lock_active = false;
         inner.reported_lock_active = false;
         inner.capture_forwarding_authorized = false;
         inner.elevated_injector_status = ElevatedInjectorStatus::default();
-        // `detach_any` is the destructive safe-reset path. Rotate the epoch
-        // whenever delivery state is discarded so a surviving tray cannot
-        // apply or acknowledge a pre-reset batch ID against the new state.
+        // Safe reset revokes payloads and receipts, but it cannot prove that an
+        // in-flight Down never reached Windows. Keep only conservative Ups
+        // until a new broker acknowledges cleanup, including across another
+        // reset before that receipt arrives.
+        if let Some(batch) = inner.inflight_inject_batch.take() {
+            for event in batch.frames.iter().flat_map(|frame| &frame.events) {
+                inner.delivered_held_input.observe(event, false);
+            }
+        }
+        inner.recovery_releases = inner.delivered_held_input.releases().into();
         inner.delivery_epoch = uuid::Uuid::new_v4().to_string();
         inner.next_inject_batch_id = 0;
         inner.last_acked_inject_batch_id = 0;
-        inner.inflight_inject_batch = None;
-        inner.delivered_held_input = DeliveredHeldInput::default();
-        inner.recovery_releases.clear();
         inner.pending_capture_release = None;
         was_attached
     }
@@ -431,6 +502,22 @@ impl InputBrokerRelay {
 
     pub(crate) fn is_attached_fresh(&self, now: Instant) -> bool {
         Self::attachment_fresh(&self.lock(), now)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn authorizes_admin_input_resume(
+        &self,
+        client: &ipc_api::client_identity::ControlClientIdentity,
+    ) -> bool {
+        let inner = self.lock();
+        Self::attachment_fresh(&inner, Instant::now())
+            && !inner.input_paused
+            && inner.attachment.as_ref().is_some_and(|attachment| {
+                client.process_id == Some(attachment.process.process_id)
+                    && client.process_creation_time == Some(attachment.process.creation_time)
+                    && client.user_sid.as_deref() == Some(attachment.process.user_sid.as_str())
+                    && client.session_id == Some(attachment.process.session_id)
+            })
     }
 
     pub(crate) fn attachment(&self) -> Option<InputBrokerAttachment> {
@@ -640,9 +727,22 @@ impl InputBrokerRelay {
     /// therefore idempotent.
     pub(crate) fn accept_local_clipboard_sequence(&self, sequence: u64) -> bool {
         let mut inner = self.lock();
-        let is_new = inner.last_accepted_clipboard_sequence != Some(sequence);
-        inner.last_accepted_clipboard_sequence = Some(sequence);
+        let is_new = inner
+            .last_accepted_clipboard_sequence
+            .is_none_or(|previous| {
+                let delta = (sequence as u32).wrapping_sub(previous as u32);
+                delta != 0 && delta < (1 << 31)
+            });
+        if is_new {
+            inner.last_accepted_clipboard_sequence = Some(sequence);
+        }
         is_new
+    }
+
+    pub(crate) fn local_clipboard_sequence_is_obsolete(&self, sequence: u64) -> bool {
+        self.lock()
+            .last_accepted_clipboard_sequence
+            .is_some_and(|previous| (sequence as u32).wrapping_sub(previous as u32) >= (1 << 31))
     }
 
     /// Synthesizes release events for keys/buttons the broker reported as
@@ -948,6 +1048,59 @@ fn release_events_for_pressed_state(inner: &InputBrokerRelayInner) -> Vec<InputE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_observations_reject_late_older_reads_and_allow_windows_counter_wrap() {
+        let relay = InputBrokerRelay::default();
+        assert!(relay.accept_local_clipboard_sequence(u64::from(u32::MAX - 1)));
+        assert!(relay.accept_local_clipboard_sequence(1));
+        assert!(relay.local_clipboard_sequence_is_obsolete(u64::from(u32::MAX)));
+        assert!(!relay.accept_local_clipboard_sequence(u64::from(u32::MAX)));
+        assert!(!relay.accept_local_clipboard_sequence(1));
+        assert!(relay.accept_local_clipboard_sequence(2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn admin_input_resume_requires_fresh_unpaused_exact_broker_incarnation() {
+        let relay = InputBrokerRelay::default();
+        let client = ipc_api::client_identity::ControlClientIdentity {
+            process_id: Some(17),
+            process_creation_time: Some(1234),
+            user_sid: Some("S-1-5-21-1-2-3-1001".into()),
+            session_id: Some(2),
+        };
+        assert!(!relay.authorizes_admin_input_resume(&client));
+        relay.attach(InputBrokerAttachment {
+            broker_token: "test".into(),
+            lock_supported: true,
+            process: InputBrokerProcessIdentity {
+                process_id: 17,
+                creation_time: 1234,
+                user_sid: client.user_sid.clone().unwrap(),
+                session_id: 2,
+            },
+        });
+        assert!(relay.authorizes_admin_input_resume(&client));
+        let mut reused_pid = client.clone();
+        reused_pid.process_creation_time = Some(1235);
+        assert!(!relay.authorizes_admin_input_resume(&reused_pid));
+        let mut other_session = client.clone();
+        other_session.session_id = Some(3);
+        assert!(!relay.authorizes_admin_input_resume(&other_session));
+        let mut other_user = client.clone();
+        other_user.user_sid = Some("S-1-5-18".into());
+        assert!(!relay.authorizes_admin_input_resume(&other_user));
+        relay.set_input_paused(true);
+        assert!(!relay.authorizes_admin_input_resume(&client));
+        relay.set_input_paused(false);
+        assert!(relay.authorizes_admin_input_resume(&client));
+        relay.lock().last_exchange_at = Some(Instant::now() - INPUT_BROKER_STALE_AFTER);
+        assert!(!relay.authorizes_admin_input_resume(&client));
+        relay.lock().last_exchange_at = Some(Instant::now());
+        relay.lock().attachment = None;
+        assert!(!relay.authorizes_admin_input_resume(&client));
+    }
 
     fn benchmark_frame(events: Vec<InputEvent>) -> PendingInjectInputFrame {
         PendingInjectInputFrame {

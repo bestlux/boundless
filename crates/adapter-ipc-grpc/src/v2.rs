@@ -23,17 +23,18 @@ use ipc_api::boundless::v1::{
     FileTransferActionRequest, FileTransferConfigReply, FileTransferInfo, FileTransferSetRequest,
     HotkeySetRequest, HotkeyTriggerRequest, ImportTrustBundleRequest, InputBrokerAttachReply,
     InputBrokerAttachRequest, InputBrokerDetachRequest, InputBrokerExchangeReply,
-    InputBrokerExchangeRequest, InputBrokerInjectFrame, InputCaptureTargetReply,
-    InputCaptureTargetRequest, InputHandoffConfigReply, InputHandoffSetRequest, InputOwnerReply,
-    InputOwnerRequest, InputRuntimeStatusReply, LayoutReply, LayoutSetRequest,
-    NearbyJoinStartRequest, NearbyJoinStatusReply, NearbyJoinStatusRequest,
-    NearbyPairingCompletionReply, NearbyPairingDecisionRequest, NearbyPairingRequestInfo,
-    NearbyRequestCodeStartReply, NearbyRequestCodeStartRequest, NearbySubmitCodeRequest,
-    OperationReply, PairCreateCodeReply, PairCreateCodeRequest, PairJoinReply, PairJoinRequest,
-    PeerInfo, PeerListReply, RemovePeerRequest, RotateTrustRequest, SafeResetRequest,
-    SendClipboardImageRequest, SendClipboardTextRequest, SendFileRequest, SendInputKeyRequest,
-    SendInputMoveRequest, StatusReply, StatusRequest, TransportEvent, TransportEventsReply,
-    TrustBundleReply, UiSnapshotReply, clipboard_broker_payload,
+    InputBrokerExchangeRequest, InputBrokerInjectFrame, InputBrokerReadyReply,
+    InputBrokerReadyRequest, InputCaptureTargetReply, InputCaptureTargetRequest,
+    InputHandoffConfigReply, InputHandoffSetRequest, InputOwnerReply, InputOwnerRequest,
+    InputRuntimeStatusReply, LayoutReply, LayoutSetRequest, NearbyJoinStartRequest,
+    NearbyJoinStatusReply, NearbyJoinStatusRequest, NearbyPairingCompletionReply,
+    NearbyPairingDecisionRequest, NearbyPairingRequestInfo, NearbyRequestCodeStartReply,
+    NearbyRequestCodeStartRequest, NearbySubmitCodeRequest, OperationReply, PairCreateCodeReply,
+    PairCreateCodeRequest, PairJoinReply, PairJoinRequest, PeerInfo, PeerListReply,
+    RemovePeerRequest, RotateTrustRequest, SafeResetRequest, SendClipboardImageRequest,
+    SendClipboardTextRequest, SendFileRequest, SendInputKeyRequest, SendInputMoveRequest,
+    StatusReply, StatusRequest, TransportEvent, TransportEventsReply, TrustBundleReply,
+    UiSnapshotReply, clipboard_broker_payload,
     control_plane_service_server::{ControlPlaneService, ControlPlaneServiceServer},
 };
 
@@ -63,6 +64,30 @@ impl ControlPlaneApi {
 #[tonic::async_trait]
 impl ControlPlaneService for ControlPlaneApi {
     type WatchUiStream = ReceiverStream<Result<UiSnapshotReply, Status>>;
+
+    async fn exchange_shell_file_broker(
+        &self,
+        request: Request<ipc_api::boundless::v1::ShellFileBrokerRequest>,
+    ) -> Result<Response<ipc_api::boundless::v1::ShellFileBrokerReply>, Status> {
+        let verified_client = verified_control_client(&request);
+        let request = request.into_inner();
+        if request.exchange_json.len() > 128 * 1024 {
+            return Err(Status::invalid_argument("shell file request too large"));
+        }
+        let exchange = serde_json::from_str(&request.exchange_json)
+            .map_err(|_| Status::invalid_argument("invalid shell file request"))?;
+        let reply = self
+            .app
+            .exchange_shell_file_broker(verified_client, request.broker_token, exchange)
+            .await
+            .map_err(|_| Status::failed_precondition("shell file broker unavailable"))?;
+        Ok(Response::new(
+            ipc_api::boundless::v1::ShellFileBrokerReply {
+                exchange_json: serde_json::to_string(&reply)
+                    .map_err(|_| Status::internal("shell file response unavailable"))?,
+            },
+        ))
+    }
 
     async fn paired_test_consent(
         &self,
@@ -321,6 +346,32 @@ impl ControlPlaneService for ControlPlaneApi {
             .await
             .map_err(|error| Status::internal(format!("build anti-idle status: {error:#}")))?;
         Ok(Response::new(map_anti_idle_status(snapshot)))
+    }
+
+    async fn exchange_session_display(
+        &self,
+        request: Request<ipc_api::boundless::v1::SessionDisplayExchangeRequest>,
+    ) -> Result<Response<ipc_api::boundless::v1::SessionDisplayExchangeReply>, Status> {
+        let verified_client = verified_control_client(&request);
+        let request = request.into_inner();
+        let reply = self
+            .app
+            .exchange_session_display(app_commands::SessionDisplayExchangeCommand {
+                verified_client,
+                broker_token: request.broker_token,
+                applied_generation: request.applied_generation,
+                applied: request.applied,
+            })
+            .await
+            .map_err(|_| Status::internal("session display exchange failed"))?;
+        Ok(Response::new(
+            ipc_api::boundless::v1::SessionDisplayExchangeReply {
+                accepted: reply.accepted,
+                generation: reply.generation,
+                display_required: reply.display_required,
+                lease_ms: reply.lease_ms,
+            },
+        ))
     }
 
     async fn set_anti_idle_config(
@@ -822,11 +873,31 @@ impl ControlPlaneService for ControlPlaneApi {
             .map_err(|error| Status::internal(format!("attach input broker: {error:#}")))?;
         Ok(Response::new(InputBrokerAttachReply {
             accepted: reply.accepted,
+            receiver_wake_supported: reply.accepted,
             broker_token: reply.broker_token,
             message: reply.message,
             protocol_revision: reply.protocol_revision,
             delivery_epoch: reply.delivery_epoch,
         }))
+    }
+
+    async fn wait_input_broker_ready(
+        &self,
+        request: Request<InputBrokerReadyRequest>,
+    ) -> Result<Response<InputBrokerReadyReply>, Status> {
+        let verified_client = verified_control_client(&request);
+        let request = request.into_inner();
+        let generation = self
+            .app
+            .wait_input_broker_ready(app_commands::InputBrokerReadyCommand {
+                verified_client,
+                broker_token: request.broker_token,
+                after_generation: request.after_generation,
+            })
+            .await
+            .map_err(|_| Status::internal("input broker wait failed"))?
+            .ok_or_else(|| Status::permission_denied("input broker wait unavailable"))?;
+        Ok(Response::new(InputBrokerReadyReply { generation }))
     }
 
     async fn exchange_input_broker(
@@ -843,6 +914,7 @@ impl ControlPlaneService for ControlPlaneApi {
                 verified_client,
                 broker_token: request.broker_token,
                 captured_events,
+                observed_local_activity: request.observed_local_activity,
                 cursor: request
                     .cursor_valid
                     .then_some((request.cursor_x, request.cursor_y)),
@@ -914,12 +986,21 @@ impl ControlPlaneService for ControlPlaneApi {
                 local_sequence: request
                     .local_sequence_valid
                     .then_some(request.local_sequence),
+                local_read_status: match ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::try_from(request.local_read_status) {
+                    Ok(ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::InvalidImage) => core_clipboard::ClipboardReadRejection::InvalidImage,
+                    Ok(ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::EncodedImageTooLarge) => core_clipboard::ClipboardReadRejection::EncodedImageTooLarge,
+                    Ok(ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::ImageDimensionsTooLarge) => core_clipboard::ClipboardReadRejection::ImageDimensionsTooLarge,
+                    Ok(ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::TextTooLarge) => core_clipboard::ClipboardReadRejection::TextTooLarge,
+                    _ => core_clipboard::ClipboardReadRejection::None,
+                },
                 apply_report: request.apply_report.map(|report| {
                     app_commands::ClipboardBrokerApplyReportCommand {
                         source_peer_id: report.source_peer_id,
                         hash: report.hash,
                         applied: report.applied,
                         message: report.message,
+                        replaced_sequence: report.replaced_sequence,
+                        applied_sequence: report.applied_sequence,
                     }
                 }),
             })
@@ -1331,6 +1412,8 @@ fn map_anti_idle_status(snapshot: AntiIdleStatusSnapshot) -> AntiIdleStatusReply
         enabled: snapshot.enabled,
         active: snapshot.active,
         display_required: snapshot.display_required,
+        display_active: snapshot.display_active,
+        display_state: snapshot.display_state,
         reason: snapshot.reason,
     }
 }
@@ -1393,6 +1476,8 @@ fn map_input_runtime(snapshot: InputRuntimeSnapshot) -> InputRuntimeStatusReply 
 fn map_clipboard_runtime(snapshot: ClipboardRuntimeSnapshot) -> ClipboardRuntimeStatusReply {
     ClipboardRuntimeStatusReply {
         backend_mode: snapshot.backend_mode,
+        last_status: snapshot.last_status,
+        last_reason: snapshot.last_reason,
     }
 }
 
@@ -1401,7 +1486,8 @@ fn clipboard_payload_from_proto(
 ) -> Option<ClipboardPayload> {
     match payload?.payload? {
         clipboard_broker_payload::Payload::Text(text) => Some(ClipboardPayload::Text(text)),
-        clipboard_broker_payload::Payload::ImageBmp(image_bmp) => {
+        clipboard_broker_payload::Payload::ImageBmp(image_bmp)
+        | clipboard_broker_payload::Payload::ImagePng(image_bmp) => {
             Some(ClipboardPayload::Image(image_bmp))
         }
     }
@@ -1412,7 +1498,11 @@ fn clipboard_payload_to_proto(payload: ClipboardPayload) -> ClipboardBrokerPaylo
         payload: Some(match payload {
             ClipboardPayload::Text(text) => clipboard_broker_payload::Payload::Text(text),
             ClipboardPayload::Image(image_bmp) => {
-                clipboard_broker_payload::Payload::ImageBmp(image_bmp)
+                if image_bmp.starts_with(core_clipboard::images::PNG_SIGNATURE) {
+                    clipboard_broker_payload::Payload::ImagePng(image_bmp)
+                } else {
+                    clipboard_broker_payload::Payload::ImageBmp(image_bmp)
+                }
             }
         }),
     }

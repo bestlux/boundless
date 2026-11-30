@@ -109,7 +109,8 @@ impl InputAuthorizationState {
     }
 
     /// A broker process died without a trustworthy side-effect receipt. Stop
-    /// every automatic owner claim until a new explicit remote handoff.
+    /// every automatic owner claim until explicit local sharing consent or a
+    /// local ClaimInputOwner command grants authority again.
     pub(super) fn require_explicit_handoff(&mut self) {
         if let Some(owner) = self.router.owner().map(str::to_string) {
             self.router.release_owner(&owner);
@@ -137,8 +138,18 @@ impl InputAuthorizationState {
         self.router.clear_peer_state(peer_id);
     }
 
-    pub(super) fn set_enabled(&mut self, enabled: bool) {
+    pub(super) fn set_enabled(&mut self, enabled: bool, explicitly_reenabled: bool) {
         self.router.set_enabled(enabled);
+        if explicitly_reenabled {
+            // Only a successful local feature off-to-on transition grants a
+            // fresh automatic claim. It never restores the previous owner or
+            // generation, and does not touch retained broker cleanup receipts.
+            if let Some(owner) = self.router.owner().map(str::to_string) {
+                self.router.release_owner(&owner);
+            }
+            self.explicit_handoff_required = false;
+            self.auto_claim_quarantined_peers.clear();
+        }
         self.advance_generation();
     }
 
@@ -147,8 +158,14 @@ impl InputAuthorizationState {
             return false;
         }
         self.broker_paused = paused;
-        // Resume restores capability, never the previous remote owner's claim.
-        self.require_explicit_handoff();
+        if paused {
+            self.require_explicit_handoff();
+        } else {
+            // Resume alone cannot clear quarantine. Preserve any explicit
+            // feature-enable consent granted after the acknowledged pause,
+            // while invalidating every pre-resume held-state generation.
+            self.record_owner_transition();
+        }
         true
     }
 
@@ -196,7 +213,8 @@ impl InputState {
         self.inject.pending_inject_frames.write().await.clear();
         *self.control.capture_target_peer_id.write().await = None;
         *self.control.lock_active.write().await = false;
-        *self.control.capture_backend_mode.write().await = "unknown".to_string();
+        // Reset routing authority, not the backend owned by the running input
+        // task. A standalone backend may never change mode after startup.
         self.inject
             .pending_inject_high_water
             .store(0, std::sync::atomic::Ordering::Release);

@@ -2,10 +2,56 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub mod images;
+pub use images::{ImageValidationError, MAX_ENCODED_IMAGE_BYTES, validate_image_payload};
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ClipboardPayload {
     Text(String),
     Image(Vec<u8>),
+}
+
+/// Content-free, deterministic failures reported by the interactive reader.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ClipboardReadRejection {
+    #[default]
+    None,
+    InvalidImage,
+    EncodedImageTooLarge,
+    ImageDimensionsTooLarge,
+    TextTooLarge,
+}
+
+impl ClipboardReadRejection {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::InvalidImage => "invalid_image",
+            Self::EncodedImageTooLarge => "image_too_large",
+            Self::ImageDimensionsTooLarge => "image_dimensions_too_large",
+            Self::TextTooLarge => "text_too_large",
+        }
+    }
+}
+
+impl From<&ImageValidationError> for ClipboardReadRejection {
+    fn from(error: &ImageValidationError) -> Self {
+        match error {
+            ImageValidationError::InvalidImage => Self::InvalidImage,
+            ImageValidationError::EncodedTooLarge => Self::EncodedImageTooLarge,
+            ImageValidationError::DimensionsTooLarge => Self::ImageDimensionsTooLarge,
+        }
+    }
+}
+
+impl From<&ClipboardPolicyError> for ClipboardReadRejection {
+    fn from(error: &ClipboardPolicyError) -> Self {
+        match error {
+            ClipboardPolicyError::ImageTooLarge { .. } => Self::EncodedImageTooLarge,
+            ClipboardPolicyError::TextTooLarge { .. } => Self::TextTooLarge,
+            ClipboardPolicyError::Disabled => Self::None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -23,7 +69,7 @@ impl Default for ClipboardPolicy {
             // ceiling; accepting an exact 256 KiB string would otherwise pass
             // clipboard validation and be dropped during wire encoding.
             max_text_bytes: 255 * 1024,
-            max_image_bytes: 8 * 1024 * 1024,
+            max_image_bytes: MAX_ENCODED_IMAGE_BYTES,
         }
     }
 }
@@ -118,7 +164,7 @@ fn sanitize_clipboard_metadata_token(
 ) -> Option<String> {
     let (key, value) = token.split_once('=')?;
     let allowed = match key {
-        "payload_type" => matches!(value, "text" | "bmp" | "image" | "unknown"),
+        "payload_type" => matches!(value, "text" | "bmp" | "png" | "image" | "unknown"),
         "disposition" => matches!(
             value,
             "sent"
@@ -148,6 +194,11 @@ fn sanitize_clipboard_metadata_token(
                 | "hash_mismatch"
                 | "clipboard_text"
                 | "clipboard_image_inline"
+                | "shell_file"
+                | "invalid_image"
+                | "image_too_large"
+                | "image_dimensions_too_large"
+                | "text_too_large"
                 | "unknown"
         ),
         "applied" | "metadata_only" => matches!(value, "true" | "false"),

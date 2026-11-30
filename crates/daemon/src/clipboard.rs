@@ -31,6 +31,7 @@ enum ClipboardRuntimeMode {
 }
 
 trait ClipboardRuntimeState {
+    async fn set_clipboard_status(&self, _status: &str, _reason: &str) {}
     fn clipboard_runtime_mode(&self) -> ClipboardRuntimeMode {
         ClipboardRuntimeMode::Direct
     }
@@ -50,9 +51,12 @@ trait ClipboardRuntimeState {
 }
 
 impl ClipboardRuntimeState for AppState {
+    async fn set_clipboard_status(&self, status: &str, reason: &str) {
+        AppState::set_clipboard_status(self, status, reason).await;
+    }
     fn clipboard_runtime_mode(&self) -> ClipboardRuntimeMode {
         match self.clipboard_backend_mode() {
-            crate::state::CLIPBOARD_DIRECT_BACKEND_MODE => ClipboardRuntimeMode::Direct,
+            crate::state::CLIPBOARD_DIRECT_BACKEND_MODE | "memory" => ClipboardRuntimeMode::Direct,
             crate::state::CLIPBOARD_USER_SESSION_BROKER_MODE => ClipboardRuntimeMode::Brokered,
             _ => ClipboardRuntimeMode::BrokerUnavailable,
         }
@@ -148,24 +152,44 @@ async fn poll_local_clipboard<S: ClipboardRuntimeState>(
     backend: &mut dyn ClipboardBackend,
     last_sequence: &mut Option<u64>,
 ) {
-    if let Some(sequence) = backend.sequence_number() {
-        if *last_sequence == Some(sequence) {
-            return;
-        }
-        *last_sequence = Some(sequence);
+    let sequence = backend.sequence_number();
+    if let Some(sequence) = sequence
+        && *last_sequence == Some(sequence)
+    {
+        return;
     }
 
     match backend.read_payload() {
         Ok(Some(payload)) => {
+            *last_sequence = sequence;
             if let Err(error) = state
                 .queue_local_clipboard_payload_for_connected_peers(payload)
                 .await
             {
+                state
+                    .set_clipboard_status("rejected", "policy_or_validation")
+                    .await;
                 warn!(error = ?error, "local clipboard sync failed");
             }
         }
-        Ok(None) => {}
+        Ok(None) => {
+            *last_sequence = sequence;
+        }
         Err(error) => {
+            let rejection = error
+                .downcast_ref::<core_clipboard::ImageValidationError>()
+                .map(core_clipboard::ClipboardReadRejection::from)
+                .or_else(|| {
+                    error
+                        .downcast_ref::<core_clipboard::ClipboardPolicyError>()
+                        .map(core_clipboard::ClipboardReadRejection::from)
+                });
+            if let Some(rejection) = rejection {
+                *last_sequence = sequence;
+                state
+                    .set_clipboard_status("rejected", rejection.reason())
+                    .await;
+            }
             debug!(error = ?error, "clipboard read unavailable");
         }
     }
@@ -193,6 +217,9 @@ async fn apply_remote_payload<S: ClipboardRuntimeState>(
             RemoteApplyOutcome::Applied
         }
         Err(error) => {
+            state
+                .set_clipboard_status("apply_failed", "apply_failed")
+                .await;
             item.retry_count = item.retry_count.saturating_add(1);
             if item.retry_count > MAX_REMOTE_CLIPBOARD_APPLY_RETRIES {
                 warn!(
@@ -226,6 +253,9 @@ trait ClipboardBackend: Send {
 }
 
 fn clipboard_backend() -> Box<dyn ClipboardBackend> {
+    if memory_clipboard_requested() {
+        return Box::<MemoryClipboardBackend>::default();
+    }
     #[cfg(windows)]
     {
         Box::new(WindowsClipboardBackendAdapter(WindowsClipboardBackend))
@@ -234,6 +264,34 @@ fn clipboard_backend() -> Box<dyn ClipboardBackend> {
     #[cfg(not(windows))]
     {
         Box::new(NoopClipboardBackend)
+    }
+}
+
+/// Smoke processes must never open the interactive desktop clipboard. This is
+/// an explicit process-local diagnostic override, also exposed in daemon status.
+pub(crate) fn memory_clipboard_requested() -> bool {
+    std::env::var("BOUNDLESS_CLIPBOARD_BACKEND").as_deref() == Ok("memory")
+}
+
+#[derive(Default)]
+struct MemoryClipboardBackend {
+    sequence: u64,
+    payload: Option<ClipboardPayload>,
+}
+
+impl ClipboardBackend for MemoryClipboardBackend {
+    fn sequence_number(&mut self) -> Option<u64> {
+        Some(self.sequence)
+    }
+
+    fn read_payload(&mut self) -> Result<Option<ClipboardPayload>> {
+        Ok(self.payload.clone())
+    }
+
+    fn write_payload(&mut self, payload: &ClipboardPayload) -> Result<()> {
+        self.payload = Some(payload.clone());
+        self.sequence = self.sequence.wrapping_add(1);
+        Ok(())
     }
 }
 
@@ -297,6 +355,46 @@ mod tests {
     use anyhow::anyhow;
 
     use super::*;
+
+    #[tokio::test]
+    async fn smoke_clipboard_backends_are_private_and_apply_real_payload_state() {
+        let state = FakeRuntimeState::default();
+        state.push_remote(PendingRemoteClipboardPayload {
+            peer_id: "fixture".into(),
+            payload: ClipboardPayload::Text("synthetic".into()),
+            hash: core_clipboard::text_hash_hex("synthetic"),
+            retry_count: 0,
+        });
+        let mut first = MemoryClipboardBackend::default();
+        let mut other = MemoryClipboardBackend::default();
+        tick_clipboard_runtime(&state, &mut first, &mut None).await;
+        assert_eq!(
+            first.read_payload().unwrap(),
+            Some(ClipboardPayload::Text("synthetic".into()))
+        );
+        assert_eq!(first.sequence_number(), Some(1));
+        assert_eq!(other.read_payload().unwrap(), None);
+        assert_eq!(other.sequence_number(), Some(0));
+        assert_eq!(state.remote_applied_hashes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn clipboard_reader_retries_busy_sequence_but_consumes_invalid_images() {
+        let state = FakeRuntimeState::default();
+        let mut backend = FakeClipboardBackend::new(Arc::new(Mutex::new(Vec::new())))
+            .with_sequence_values([Some(1), Some(1), Some(2), Some(2)])
+            .with_read_results([
+                Err(anyhow!("clipboard busy")),
+                Ok(Some(ClipboardPayload::Text("retry".into()))),
+                Err(core_clipboard::ImageValidationError::InvalidImage.into()),
+            ]);
+        let mut last_sequence = None;
+        for _ in 0..4 {
+            tick_clipboard_runtime(&state, &mut backend, &mut last_sequence).await;
+        }
+        assert_eq!(backend.read_calls, 3);
+        assert_eq!(last_sequence, Some(2));
+    }
 
     #[derive(Default)]
     struct FakeRuntimeState {

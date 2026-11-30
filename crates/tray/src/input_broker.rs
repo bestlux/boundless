@@ -52,10 +52,12 @@ struct BrokerCaptureForwardingGate {
 struct BrokerCaptureBatch {
     captured_events: Vec<core_input::InputEvent>,
     handoff_probe: Option<(i32, i32)>,
+    observed_local_activity: bool,
 }
 
 #[derive(Debug, Default)]
 struct ClipboardBrokerState {
+    local_read_status: core_clipboard::ClipboardReadRejection,
     last_sequence: Option<u64>,
     pending_local_payload: Option<PendingLocalClipboardPayload>,
     unread_newer_sequence: Option<u64>,
@@ -801,8 +803,12 @@ impl InjectedInputState {
     }
 
     fn switch_to_direct_lane(&mut self) -> Result<()> {
-        ensure_direct_input_lane_available()?;
-        let num_lock_on = platform_windows::input::num_lock_state_from_dedicated_message_lane()
+        let environment = self.elevated_controller.as_ref().map_or_else(
+            ElevatedInputEnvironment::default,
+            |controller| controller.inner.environment,
+        );
+        ensure_direct_input_lane_available_with(environment.direct_lane_available)?;
+        let num_lock_on = (environment.num_lock_state)()
             .context("refresh destination Num Lock while leaving elevated input")?;
         if !self
             .windows_input
@@ -960,9 +966,11 @@ impl ClipboardBrokerState {
             // ResourceExhausted retry loop at the tonic boundary.
             self.pending_local_payload = None;
             self.last_sequence = Some(sequence);
+            self.local_read_status = (&error).into();
             return Some(error);
         }
 
+        self.local_read_status = core_clipboard::ClipboardReadRejection::None;
         self.pending_local_payload = Some(PendingLocalClipboardPayload { sequence, payload });
         None
     }
@@ -975,6 +983,21 @@ impl ClipboardBrokerState {
         match result {
             Ok(payload) => Ok(self.stage_local_read(sequence, payload)),
             Err(error) => {
+                let rejection = error
+                    .downcast_ref::<core_clipboard::ImageValidationError>()
+                    .map(core_clipboard::ClipboardReadRejection::from)
+                    .or_else(|| {
+                        error
+                            .downcast_ref::<core_clipboard::ClipboardPolicyError>()
+                            .map(core_clipboard::ClipboardReadRejection::from)
+                    });
+                if let Some(rejection) = rejection {
+                    // This value cannot become valid while its sequence is
+                    // unchanged. Report the safe reason, then wait for a copy.
+                    self.stage_local_read(sequence, None);
+                    self.local_read_status = rejection;
+                    return Ok(None);
+                }
                 self.unread_newer_sequence = Some(sequence);
                 Err(error)
             }
@@ -1095,10 +1118,16 @@ impl BrokerCaptureForwardingGate {
         lock_active: bool,
         safety_allows_forwarding: bool,
     ) -> BrokerCaptureBatch {
+        // Preserve only activity metadata from the local hook pump when local
+        // keys are withheld from the remote capture stream.
+        let observed_local_activity = !observed_events.is_empty();
         if !safety_allows_forwarding {
             self.daemon_authorized = false;
             self.staged_events.clear();
-            return BrokerCaptureBatch::default();
+            return BrokerCaptureBatch {
+                observed_local_activity,
+                ..Default::default()
+            };
         }
 
         if !lock_active {
@@ -1118,6 +1147,7 @@ impl BrokerCaptureForwardingGate {
             return BrokerCaptureBatch {
                 captured_events: Vec::new(),
                 handoff_probe: (dx != 0 || dy != 0).then_some((dx, dy)),
+                observed_local_activity,
             };
         }
 
@@ -1131,12 +1161,16 @@ impl BrokerCaptureForwardingGate {
             .saturating_add((observed_count.saturating_sub(accepted)) as u64);
 
         if !self.daemon_authorized {
-            return BrokerCaptureBatch::default();
+            return BrokerCaptureBatch {
+                observed_local_activity,
+                ..Default::default()
+            };
         }
 
         BrokerCaptureBatch {
             captured_events: std::mem::take(&mut self.staged_events),
             handoff_probe: None,
+            observed_local_activity,
         }
     }
 
@@ -1199,6 +1233,7 @@ pub(super) struct InputBrokerShutdownSignal {
 #[derive(Clone)]
 pub(super) struct InputBrokerPauseControl {
     pause_tx: tokio::sync::watch::Sender<bool>,
+    pause_ready_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl InputBrokerPauseControl {
@@ -1209,6 +1244,9 @@ impl InputBrokerPauseControl {
     }
 
     fn pause_with(&self, release_local_lock: impl FnOnce()) {
+        if !self.is_paused() {
+            self.pause_ready_tx.send_replace(false);
+        }
         self.pause_tx.send_replace(true);
         // Publish before unlock: an in-flight exchange samples its safety
         // generation before checking pause, so neither side can stale-relock.
@@ -1216,7 +1254,33 @@ impl InputBrokerPauseControl {
     }
 
     pub(super) fn resume(&self) {
+        self.pause_ready_tx.send_replace(false);
         self.pause_tx.send_replace(false);
+    }
+
+    pub(super) fn resume_if_ready(&self) -> bool {
+        if !self.is_pause_ready() {
+            return false;
+        }
+        self.resume();
+        true
+    }
+
+    pub(super) fn is_pause_ready(&self) -> bool {
+        self.is_paused() && *self.pause_ready_tx.borrow()
+    }
+
+    pub(super) async fn wait_for_pause_ready(&self) -> Result<()> {
+        let mut ready_rx = self.pause_ready_tx.subscribe();
+        loop {
+            if !self.is_paused() {
+                bail!("input pause changed before cleanup was confirmed");
+            }
+            if *ready_rx.borrow_and_update() {
+                return Ok(());
+            }
+            ready_rx.changed().await.context("input broker cleanup monitor stopped")?;
+        }
     }
 
     pub(super) fn is_paused(&self) -> bool {
@@ -1282,15 +1346,18 @@ pub(super) fn spawn_input_broker_supervisor(
 ) -> Result<InputBrokerSupervisor> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
+    let (pause_ready_tx, _) = tokio::sync::watch::channel(false);
+    let supervisor_pause_ready_tx = pause_ready_tx.clone();
     let thread = std::thread::Builder::new()
         .name("boundless-input-broker".to_string())
         .spawn(move || {
-            input_broker_supervisor_loop(endpoint, elevated_input_controller, shutdown_rx, pause_rx)
+            input_broker_supervisor_loop(endpoint, elevated_input_controller, shutdown_rx, pause_rx,
+                supervisor_pause_ready_tx)
         })
         .context("spawn input broker supervisor")?;
     Ok(InputBrokerSupervisor {
         shutdown: InputBrokerShutdownSignal { shutdown_tx },
-        pause: InputBrokerPauseControl { pause_tx },
+        pause: InputBrokerPauseControl { pause_tx, pause_ready_tx },
         thread: Some(thread),
     })
 }
@@ -1300,6 +1367,7 @@ fn input_broker_supervisor_loop(
     elevated_input_controller: ElevatedInputController,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     pause_rx: tokio::sync::watch::Receiver<bool>,
+    pause_ready_tx: tokio::sync::watch::Sender<bool>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1323,6 +1391,7 @@ fn input_broker_supervisor_loop(
         // request.
         let mut safety_unlock = SafetyUnlockReconciler::default();
         loop {
+            pause_ready_tx.send_replace(false);
             if inject_batches.local_cleanup_pending()
                 && !*pause_rx.borrow()
                 && !retry_pending_local_cleanup(&mut inject_batches)
@@ -1343,6 +1412,7 @@ fn input_broker_supervisor_loop(
                 &mut safety_unlock,
                 &elevated_input_controller,
                 pause_rx.clone(),
+                &pause_ready_tx,
             )
             .await
             {
@@ -1463,6 +1533,7 @@ async fn run_input_broker_session(
     safety_unlock: &mut SafetyUnlockReconciler,
     elevated_input_controller: &ElevatedInputController,
     mut pause_rx: tokio::sync::watch::Receiver<bool>,
+    pause_ready_tx: &tokio::sync::watch::Sender<bool>,
 ) -> Result<BrokerSessionEnd> {
     let initially_paused = *pause_rx.borrow();
     // Fail closed: never broker interactive input from a non-interactive
@@ -1508,11 +1579,21 @@ async fn run_input_broker_session(
                 bail!("elevated input cleanup remained pending without a service-session broker");
             }
         }
+        if initially_paused
+            && input_capture_is_direct_daemon(&backend_mode)
+            && !inject_batches.local_cleanup_pending()
+            && !inject_batches.input_session_reset_required
+        {
+            // A direct daemon has no tray broker exchange to acknowledge.
+            // Its policy transition still occurs before the UI resumes.
+            pause_ready_tx.send_replace(true);
+        }
         return Ok(BrokerSessionEnd::NotNeeded);
     }
 
     if initially_paused {
-        return run_paused_broker_session(client, inject_batches, &mut pause_rx, &mut shutdown_rx).await;
+        return run_paused_broker_session(client, inject_batches, &mut pause_rx, &mut shutdown_rx,
+            pause_ready_tx).await;
     }
 
     let mut pump =
@@ -1555,10 +1636,13 @@ async fn run_input_broker_session(
         return Ok(BrokerSessionEnd::NotNeeded);
     }
     inject_batches.begin_delivery_epoch(&attach.delivery_epoch)?;
-    let broker_token = attach.broker_token;
-    let delivery_epoch = attach.delivery_epoch;
+    let broker_token = &attach.broker_token;
+
+    elevated_input_controller.request_resume();
 
     let mut input_client = client.clone();
+    let display_session = crate::session_display::SessionDisplayTask::start(client.clone(), broker_token.clone());
+    let shell_file_task = tokio::spawn(shell_file_broker_loop(client.clone(), broker_token.clone()));
     let clipboard_task = tokio::spawn(clipboard_broker_supervisor_loop(
         client.clone(),
         broker_token.clone(),
@@ -1571,7 +1655,7 @@ async fn run_input_broker_session(
     let (loop_result, session_end) = supervise_input_exchange(
         input_broker_exchange_loop(
             &mut input_client,
-            &broker_token,
+            &attach,
             &mut pump,
             &mut injected_state,
             inject_batches,
@@ -1589,6 +1673,9 @@ async fn run_input_broker_session(
     // its clipboard worker before token cleanup.
     clipboard_task.abort();
     let _ = clipboard_task.await;
+    drop(display_session);
+    shell_file_task.abort();
+    let _ = shell_file_task.await;
 
     // Preserve the intended held state before fail-open cleanup. A later
     // same-epoch session restores it only after the daemon reauthorizes the
@@ -1630,8 +1717,8 @@ async fn run_input_broker_session(
         let detached = tokio::time::timeout(
             INPUT_BROKER_CLEANUP_RPC_TIMEOUT,
             client.detach_input_broker(InputBrokerDetachRequest {
-                broker_token,
-                delivery_epoch,
+                broker_token: attach.broker_token,
+                delivery_epoch: attach.delivery_epoch,
                 acked_inject_batch_id: inject_batches.acked_batch_id(),
                 reset_input_session,
             }),
@@ -1645,6 +1732,12 @@ async fn run_input_broker_session(
     }
 
     loop_result.map(|_| session_end)
+}
+
+fn input_capture_is_direct_daemon(backend_mode: &str) -> bool {
+    matches!(backend_mode,
+        "hook_raw" | "hook" | "hook_raw_keyboard_hook_degraded"
+        | "hook_escape_detector_unavailable" | "polling" | "noop")
 }
 
 fn should_detach_input_broker_session(
@@ -1691,7 +1784,9 @@ async fn run_paused_broker_session(
     inject_batches: &mut BrokerInjectBatchState,
     pause_rx: &mut tokio::sync::watch::Receiver<bool>,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+    pause_ready_tx: &tokio::sync::watch::Sender<bool>,
 ) -> Result<BrokerSessionEnd> {
+    let readiness = BrokerPauseReadinessGuard(pause_ready_tx.clone());
     let attach = tokio::select! {
         result = client.attach_input_broker(InputBrokerAttachRequest {
             broker_version: env!("CARGO_PKG_VERSION").into(),
@@ -1706,6 +1801,7 @@ async fn run_paused_broker_session(
     inject_batches.begin_delivery_epoch(&attach.delivery_epoch)?;
     let input_client = client.clone();
     let token = attach.broker_token.clone();
+    let display_session = crate::session_display::SessionDisplayTask::start(client.clone(), token.clone());
     let (result, end) = supervise_paused_broker_channels(
         paused_input_exchange_loop(
             move |request| {
@@ -1715,11 +1811,21 @@ async fn run_paused_broker_session(
             &attach.broker_token,
             inject_batches,
             apply_injected_input_events,
+            |ready| { pause_ready_tx.send_replace(ready); },
         ),
-        clipboard_broker_supervisor_loop(client.clone(), token),
+        async {
+            tokio::join!(
+                clipboard_broker_supervisor_loop(client.clone(), token.clone()),
+                shell_file_broker_loop(client.clone(), token),
+            );
+        },
         pause_rx,
         shutdown_rx,
     ).await;
+    // A failed heartbeat revokes Resume before any asynchronous detach can
+    // reset daemon authorization. The guard also covers attach/error exits.
+    drop(readiness);
+    drop(display_session);
     if should_detach_input_broker_session(end, inject_batches) {
         let _ = tokio::time::timeout(INPUT_BROKER_CLEANUP_RPC_TIMEOUT,
             client.detach_input_broker(InputBrokerDetachRequest {
@@ -1733,16 +1839,26 @@ async fn run_paused_broker_session(
     result.map(|_| end)
 }
 
-async fn paused_input_exchange_loop<Exchange, ExchangeFuture, Apply>(
+struct BrokerPauseReadinessGuard(tokio::sync::watch::Sender<bool>);
+
+impl Drop for BrokerPauseReadinessGuard {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
+}
+
+async fn paused_input_exchange_loop<Exchange, ExchangeFuture, Apply, Ready>(
     mut exchange: Exchange,
     broker_token: &str,
     inject_batches: &mut BrokerInjectBatchState,
     mut apply_release: Apply,
+    mut publish_ready: Ready,
 ) -> Result<()>
 where
     Exchange: FnMut(InputBrokerExchangeRequest) -> ExchangeFuture,
     ExchangeFuture: std::future::Future<Output = Result<InputBrokerExchangeReply>>,
     Apply: FnMut(&[core_input::InputEvent], &mut InjectedInputState) -> InputSendOutcome,
+    Ready: FnMut(bool),
 {
     let mut first_exchange = true;
     let mut release_state = InjectedInputState::with_windows_input(
@@ -1782,6 +1898,14 @@ where
         if inject_batches.process_local_cleanup_with(&mut cleanup_state, &mut apply_release) {
             inject_batches.process_with(&mut release_state, &mut apply_release);
         }
+        // An empty accepted reply proves the daemon consumed the previous
+        // cleanup receipt. Native cleanup completion alone is insufficient:
+        // a late reset detach or retained release batch could still revoke
+        // the enable command if the UI resumed earlier.
+        publish_ready(reply.inject_batch_id == 0
+            && !inject_batches.local_cleanup_pending()
+            && !inject_batches.backpressure_active()
+            && !inject_batches.input_session_reset_required);
         tokio::time::sleep(CLIPBOARD_BROKER_POLL).await;
     }
 }
@@ -1794,13 +1918,15 @@ fn is_input_release(event: &core_input::InputEvent) -> bool {
 
 async fn input_broker_exchange_loop(
     client: &mut ControlPlaneServiceClient<Channel>,
-    broker_token: &str,
+    attach: &InputBrokerAttachReply,
     pump: &mut HookInputPump,
     injected_state: &mut InjectedInputState,
     inject_batches: &mut BrokerInjectBatchState,
     safety_unlock: &mut SafetyUnlockReconciler,
     pause_rx: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
+    let broker_token = attach.broker_token.as_str();
+    let mut receiver_wake = BrokerReceiverWake::new(attach.receiver_wake_supported);
     let mut injected_frame_count = 0u32;
     let mut inject_failure_count = 0u32;
     let mut capture_forwarding = BrokerCaptureForwardingGate::default();
@@ -1808,11 +1934,20 @@ async fn input_broker_exchange_loop(
         safety_unlock.observe(pump.drain_control_actions());
         let observed_events = pump.poll_events();
         let observed_event_count = observed_events.len();
-        let capture_batch = capture_forwarding.prepare_batch(
+        // The input hook can observe the boundary before OLE dispatches
+        // DragEnter. Withhold ordinary edge probes for the whole local held
+        // button gesture, so the native file admission owns the first handoff.
+        let local_button_gesture = platform_windows::input::is_virtual_key_down(1)
+            || observed_events.iter().any(|event| matches!(event,
+                core_input::InputEvent::MouseButton {
+                    button: core_input::MouseButton::Left, ..
+                }));
+        let mut capture_batch = capture_forwarding.prepare_batch(
             observed_events,
             pump.lock_active(),
             safety_unlock.should_forward_captured_events(),
         );
+        gate_shell_drag_capture(&mut capture_batch, shell_drag_handoff_waiting(), local_button_gesture);
         let captured = capture_batch.captured_events;
         let handoff_probe = capture_batch.handoff_probe;
         let cursor = pump
@@ -1841,6 +1976,7 @@ async fn input_broker_exchange_loop(
             .exchange_input_broker(InputBrokerExchangeRequest {
                 broker_token: broker_token.to_string(),
                 captured_events: broker_events_from_input_events(&captured),
+                observed_local_activity: capture_batch.observed_local_activity,
                 cursor_valid: cursor.is_some(),
                 cursor_x: cursor.map(|(x, _)| x).unwrap_or_default(),
                 cursor_y: cursor.map(|(_, y)| y).unwrap_or_default(),
@@ -1969,13 +2105,36 @@ async fn input_broker_exchange_loop(
         } else {
             INPUT_BROKER_IDLE_POLL
         };
-        tokio::time::sleep(poll).await;
+        receiver_wake
+            .wait_until_exchange(poll, inject_batches.backpressure_active(), |generation| {
+                wait_for_input_broker_ready(client.clone(), broker_token, generation)
+            })
+            .await;
     }
 }
 
 #[cfg(test)]
 mod input_broker_tests {
     use super::*;
+
+    fn recovery_environment() -> ElevatedInputEnvironment {
+        ElevatedInputEnvironment {
+            direct_lane_available: || Ok(true),
+            num_lock_state: || Ok(false),
+            saved_consent: || Ok(false),
+        }
+    }
+
+    #[test]
+    fn standalone_capture_modes_can_resume_without_a_tray_broker_receipt() {
+        for mode in ["hook_raw", "hook", "hook_raw_keyboard_hook_degraded",
+            "hook_escape_detector_unavailable", "polling", "noop"] {
+            assert!(input_capture_is_direct_daemon(mode), "{mode}");
+        }
+        for mode in ["unknown", "", "user_session_broker", "service_session_unsupported"] {
+            assert!(!input_capture_is_direct_daemon(mode), "{mode}");
+        }
+    }
 
     #[tokio::test]
     async fn paused_connection_driver_keeps_clipboard_running_across_reconnects() {
@@ -1989,6 +2148,7 @@ mod input_broker_tests {
                 |request| {
                     assert_eq!(request.broker_token, token);
                     assert!(request.input_paused);
+                    assert!(!request.observed_local_activity);
                     assert!(request.captured_events.is_empty());
                     assert!(!request.cursor_valid && !request.bounds_valid && !request.lock_active);
                     assert_eq!((request.handoff_probe_dx, request.handoff_probe_dy), (0, 0));
@@ -2000,6 +2160,7 @@ mod input_broker_tests {
                     }
                 }, token, &mut batches,
                 |_, _| panic!("idle paused mode must not inject or acquire input"),
+                |_| {},
             );
             // A scheduled clipboard worker runs through the actual connection
             // supervisor; daemon tests separately verify both payload directions.
@@ -2036,7 +2197,7 @@ mod input_broker_tests {
                 }], ..Default::default()
             };
             let error = paused_input_exchange_loop(|_| std::future::ready(Ok(reply.clone())),
-                "token", &mut batches, |_, _| panic!("ordinary input reached paused native backend"))
+                "token", &mut batches, |_, _| panic!("ordinary input reached paused native backend"), |_| {})
                 .await.expect_err("ordinary event rejected");
             assert!(error.to_string().contains("non-release"));
             assert_eq!(batches.acked_batch_id(), 0);
@@ -2071,7 +2232,7 @@ mod input_broker_tests {
             assert_eq!(events, std::slice::from_ref(&up));
             applications.set(applications.get() + 1);
             InputSendOutcome { committed_event_count: events.len(), remaining_events: Vec::new(), error: None }
-        }).await;
+        }, |_| {}).await;
         assert!(result.is_err());
         assert_eq!(applications.get(), 1);
         assert_eq!(batches.acked_batch_id(), 1);
@@ -2098,6 +2259,7 @@ mod input_broker_tests {
         assert_eq!(batches.acked_batch_id(), 0, "cancellation is not complete while its committed Down remains held");
         let exchanges = std::cell::Cell::new(0);
         let releases = std::cell::Cell::new(0);
+        let readiness = std::cell::RefCell::new(Vec::new());
         let result = paused_input_exchange_loop(|request| {
             let count = exchanges.get(); exchanges.set(count + 1);
             if count < 2 {
@@ -2110,7 +2272,12 @@ mod input_broker_tests {
                     inject_authorization_generation: 1, inject_frames: frames, ..Default::default() }))
             } else {
                 assert_eq!(request.acked_inject_batch_id, 8, "only the completed replacement recovery is acknowledged");
-                std::future::ready(Err(anyhow::anyhow!("fixture complete")))
+                std::future::ready(if count == 2 {
+                    assert_eq!(*readiness.borrow(), vec![false, false], "native cleanup alone cannot authorize Resume");
+                    Ok(InputBrokerExchangeReply { accepted: true, ..Default::default() })
+                } else {
+                    Err(anyhow::anyhow!("fixture complete"))
+                })
             }
         }, "token", &mut batches, |events, state| {
             assert_eq!(events, std::slice::from_ref(&up));
@@ -2120,18 +2287,42 @@ mod input_broker_tests {
             } else {
                 observe_injected_input_outcome(events, state, InputSendOutcome { committed_event_count: events.len(), remaining_events: Vec::new(), error: None })
             }
-        }).await;
+        }, |ready| readiness.borrow_mut().push(ready)).await;
         assert!(result.expect_err("bounded fixture").to_string().contains("fixture complete"));
-        assert_eq!(exchanges.get(), 3);
+        assert_eq!(exchanges.get(), 4);
         assert_eq!(releases.get(), 3);
         assert!(!batches.local_cleanup_pending());
+        assert_eq!(*readiness.borrow(), vec![false, false, true]);
+    }
+
+    #[test]
+    fn resume_requires_current_paused_session_readiness() {
+        let control = InputBrokerPauseControl {
+            pause_tx: tokio::sync::watch::channel(false).0,
+            pause_ready_tx: tokio::sync::watch::channel(false).0,
+        };
+        control.pause_with(|| {});
+        assert!(!control.resume_if_ready());
+        control.pause_ready_tx.send_replace(true);
+        control.pause_with(|| {});
+        assert!(control.is_pause_ready(), "repeated Pause cannot discard settled cleanup");
+        let readiness = BrokerPauseReadinessGuard(control.pause_ready_tx.clone());
+        drop(readiness);
+        assert!(!control.resume_if_ready(), "session loss invalidates the pending UI completion");
+        assert!(control.is_paused());
+        control.pause_ready_tx.send_replace(true);
+        assert!(control.resume_if_ready());
+        assert!(!control.is_paused());
+        control.pause_with(|| {});
+        assert!(!control.resume_if_ready(), "a new Pause needs a new cleanup acknowledgement");
     }
 
     #[tokio::test]
     async fn local_pause_interrupts_stalled_exchange_without_waiting_for_ipc() {
         let (pause_tx, mut pause_rx) = tokio::sync::watch::channel(false);
         let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-        let control = InputBrokerPauseControl { pause_tx };
+        let control = InputBrokerPauseControl { pause_tx,
+            pause_ready_tx: tokio::sync::watch::channel(false).0 };
         let blocked_exchange = tokio::spawn(async move {
             supervise_input_exchange(std::future::pending(), &mut pause_rx, &mut shutdown_rx).await.1
         });
@@ -2168,6 +2359,7 @@ mod input_broker_tests {
             message: String::new(),
             protocol_revision: 0,
             delivery_epoch: String::new(),
+            receiver_wake_supported: false,
         };
 
         let error = validate_input_broker_attach_revision(&old_daemon_reply)
@@ -2204,7 +2396,9 @@ mod input_broker_tests {
 
     #[test]
     fn elevated_cleanup_retains_confirmed_and_possible_direct_releases() {
-        let controller = ElevatedInputController::start().expect("start test controller");
+        let controller = ElevatedInputController::start_with_environment(
+            String::new(), recovery_environment(),
+        ).expect("start test controller");
         update_elevated_input_status(&controller.inner.status, |status| {
             status.state = platform_windows::elevated_input::InputInjectorState::Unavailable;
             status.reason =
@@ -2266,8 +2460,58 @@ mod input_broker_tests {
     }
 
     #[test]
+    fn elevated_recovery_keeps_releases_pending_until_helper_absence_is_confirmed() {
+        for probe in [
+            (|| Ok(false)) as fn() -> Result<bool>,
+            || Err(anyhow::anyhow!("scripted ownership probe failure")),
+        ] {
+            let controller = ElevatedInputController::start_with_environment(
+                String::new(),
+                ElevatedInputEnvironment {
+                    direct_lane_available: probe,
+                    num_lock_state: || panic!("blocked recovery must not refresh Num Lock"),
+                    ..recovery_environment()
+                },
+            ).expect("start test controller");
+            update_elevated_input_status(&controller.inner.status, |status| {
+                status.state = platform_windows::elevated_input::InputInjectorState::Unavailable;
+                status.direct_fallback_safe = false;
+                status.direct_recovery_cleanup_required = true;
+            });
+            let mut injected = InjectedInputState::with_elevated_controller(
+                WindowsNumLockState::new(false), controller,
+            );
+            injected.observe(&[core_input::InputEvent::Key {
+                scan_code: 29,
+                state: core_input::KeyState::Down,
+                semantics: core_input::KeySemantics::Physical,
+            }]);
+            let mut batch = BrokerInjectBatchState::default();
+            batch.stage_local_cleanup(&mut injected);
+            let pending_releases = batch.pending_local_releases.clone();
+            assert_eq!(pending_releases.len(), 1);
+            assert!(!batch.process_local_cleanup_with(&mut injected, |_, _| {
+                panic!("unconfirmed helper absence must not inject direct releases")
+            }));
+            assert_eq!(batch.pending_local_releases, pending_releases);
+            assert!(batch.pending_elevated_cleanup.is_some());
+            assert_eq!(injected.delivery_lane, InputDeliveryLane::Blocked);
+            assert!(!injected.elevated_status().direct_fallback_safe);
+            assert!(injected.elevated_status().direct_recovery_cleanup_required);
+            assert_eq!(injected.elevated_status().reason,
+                platform_windows::elevated_input::InputInjectorReason::ShutdownIncomplete);
+            // The transition itself must also re-check ownership, independently
+            // of the controller's earlier stop result.
+            assert!(injected.switch_to_direct_lane().is_err());
+            assert_eq!(injected.delivery_lane, InputDeliveryLane::Blocked);
+        }
+    }
+
+    #[test]
     fn hard_helper_exit_resets_authorization_and_releases_held_ctrl_before_direct_resume() {
-        let controller = ElevatedInputController::start().expect("start test controller");
+        let controller = ElevatedInputController::start_with_environment(
+            String::new(), recovery_environment(),
+        ).expect("start test controller");
         update_elevated_input_status(&controller.inner.status, |status| {
             status.state = platform_windows::elevated_input::InputInjectorState::Unavailable;
             status.reason = platform_windows::elevated_input::InputInjectorReason::ParentExited;
@@ -2331,7 +2575,9 @@ mod input_broker_tests {
 
     #[test]
     fn hard_helper_exit_while_direct_and_idle_clears_recovery_latch_during_cleanup() {
-        let controller = ElevatedInputController::start().expect("start test controller");
+        let controller = ElevatedInputController::start_with_environment(
+            String::new(), recovery_environment(),
+        ).expect("start test controller");
         update_elevated_input_status(&controller.inner.status, |status| {
             status.state = platform_windows::elevated_input::InputInjectorState::Unavailable;
             status.reason = platform_windows::elevated_input::InputInjectorReason::ParentExited;
@@ -2362,7 +2608,9 @@ mod input_broker_tests {
 
     #[test]
     fn hard_helper_exit_between_sessions_completes_controller_only_recovery() {
-        let controller = ElevatedInputController::start().expect("start test controller");
+        let controller = ElevatedInputController::start_with_environment(
+            String::new(), recovery_environment(),
+        ).expect("start test controller");
         update_elevated_input_status(&controller.inner.status, |status| {
             status.state = platform_windows::elevated_input::InputInjectorState::Active;
             status.direct_fallback_safe = false;
@@ -3740,6 +3988,28 @@ mod input_broker_tests {
     }
 
     #[test]
+    fn local_typing_reports_activity_without_forwarding_keys_or_creating_a_probe() {
+        let mut gate = BrokerCaptureForwardingGate::default();
+        let batch = gate.prepare_batch(
+            vec![core_input::InputEvent::Key {
+                scan_code: 30,
+                state: core_input::KeyState::Down,
+                semantics: core_input::KeySemantics::Physical,
+            }],
+            false,
+            true,
+        );
+        assert!(batch.observed_local_activity);
+        assert!(batch.captured_events.is_empty());
+        assert!(batch.handoff_probe.is_none());
+
+        // An idle exchange must not renew activity from a previous batch.
+        let idle = gate.prepare_batch(Vec::new(), false, true);
+        assert!(!idle.observed_local_activity);
+        assert!(idle.captured_events.is_empty());
+    }
+
+    #[test]
     fn captured_events_wait_for_lock_and_daemon_authorization() {
         let mut gate = BrokerCaptureForwardingGate::default();
         let local_batch = gate.prepare_batch(
@@ -3894,6 +4164,41 @@ mod input_broker_tests {
             "an unchanged oversize sequence must not retry toward tonic"
         );
         assert!(state.should_read_sequence(53));
+        assert_eq!(
+            state.local_read_status,
+            core_clipboard::ClipboardReadRejection::EncodedImageTooLarge
+        );
+    }
+
+    #[test]
+    fn invalid_native_clipboard_image_is_reported_once_without_rereading_or_retrying_payload() {
+        let mut state = ClipboardBrokerState::default();
+        state
+            .stage_local_read_result(
+                61,
+                Err(core_clipboard::ImageValidationError::DimensionsTooLarge.into()),
+            )
+            .expect("deterministic native failure is consumed");
+        assert!(!state.should_read_sequence(61));
+        assert!(state.should_read_sequence(62));
+        assert!(state.local_payload_for_request().is_none());
+        assert_eq!(
+            state.local_read_status,
+            core_clipboard::ClipboardReadRejection::ImageDimensionsTooLarge
+        );
+        state
+            .stage_local_read_result(
+                62,
+                Ok(Some(core_clipboard::ClipboardPayload::Text(
+                    "next copy".into(),
+                ))),
+            )
+            .unwrap();
+        assert_eq!(
+            state.local_read_status,
+            core_clipboard::ClipboardReadRejection::None
+        );
+        assert!(state.local_payload_for_request().is_some());
     }
 
     #[test]
@@ -3993,6 +4298,7 @@ mod input_broker_tests {
             hash: "hash-a".to_string(),
             applied: true,
             message: String::new(),
+            ..Default::default()
         });
 
         assert_eq!(
@@ -4397,7 +4703,8 @@ mod input_broker_tests {
         });
         let mut supervisor = InputBrokerSupervisor {
             shutdown: InputBrokerShutdownSignal { shutdown_tx },
-            pause: InputBrokerPauseControl { pause_tx: tokio::sync::watch::channel(false).0 },
+            pause: InputBrokerPauseControl { pause_tx: tokio::sync::watch::channel(false).0,
+                pause_ready_tx: tokio::sync::watch::channel(false).0 },
             thread: Some(thread),
         };
 
@@ -4437,9 +4744,13 @@ fn observe_injected_input_outcome(
 }
 
 fn ensure_direct_input_lane_available() -> Result<()> {
-    if !platform_windows::elevated_input::direct_input_lane_available()
-        .context("probe elevated input lane before direct injection")?
-    {
+    ensure_direct_input_lane_available_with(
+        platform_windows::elevated_input::direct_input_lane_available,
+    )
+}
+
+fn ensure_direct_input_lane_available_with(probe: fn() -> Result<bool>) -> Result<()> {
+    if !probe().context("probe elevated input lane before direct injection")? {
         bail!("elevated input helper still owns the interactive input lane");
     }
     Ok(())
@@ -4488,6 +4799,23 @@ async fn clipboard_broker_exchange_once(
             apply_report: state.apply_report_for_request(),
             local_sequence_valid: local_sequence.is_some(),
             local_sequence: local_sequence.unwrap_or_default(),
+            local_read_status: match state.local_read_status {
+                core_clipboard::ClipboardReadRejection::None => {
+                    ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::None
+                }
+                core_clipboard::ClipboardReadRejection::InvalidImage => {
+                    ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::InvalidImage
+                }
+                core_clipboard::ClipboardReadRejection::EncodedImageTooLarge => {
+                    ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::EncodedImageTooLarge
+                }
+                core_clipboard::ClipboardReadRejection::ImageDimensionsTooLarge => {
+                    ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::ImageDimensionsTooLarge
+                }
+                core_clipboard::ClipboardReadRejection::TextTooLarge => {
+                    ipc_api::boundless::v1::ClipboardBrokerLocalReadStatus::TextTooLarge
+                }
+            } as i32,
         })
         .await?
         .into_inner();
@@ -4495,6 +4823,7 @@ async fn clipboard_broker_exchange_once(
         bail!("clipboard broker exchange rejected: {}", reply.message);
     }
     state.mark_apply_report_accepted();
+    state.local_read_status = core_clipboard::ClipboardReadRejection::None;
     let local_disposition = ClipboardBrokerLocalPayloadDisposition::try_from(
         reply.local_payload_disposition,
     )
@@ -4515,11 +4844,13 @@ async fn clipboard_broker_exchange_once(
                 "boundless clipboard remote payload deferred because a newer local value is pending"
             );
         } else {
-            let result = write_clipboard_payload(remote_payload).await;
+            let result = write_clipboard_payload(remote_payload, state.last_sequence).await;
             state.stage_apply_report(ClipboardBrokerApplyReport {
                 source_peer_id: reply.remote_source_peer_id,
                 hash: reply.remote_hash,
                 applied: result.is_ok(),
+                replaced_sequence: result.as_ref().ok().map(|(before, _)| *before),
+                applied_sequence: result.as_ref().ok().map(|(_, after)| *after),
                 message: result
                     .err()
                     .map(|error| format!("{error:#}"))
@@ -4627,14 +4958,21 @@ async fn stage_clipboard_payload_if_changed(
     }
 }
 
-async fn write_clipboard_payload(payload: ClipboardBrokerPayload) -> Result<()> {
+async fn write_clipboard_payload(payload: ClipboardBrokerPayload, expected_sequence: Option<u64>) -> Result<(u64, u64)> {
     let payload = clipboard_payload_from_proto(payload).context("clipboard broker payload empty")?;
-    tokio::task::spawn_blocking(move || {
+    let expected_sequence = expected_sequence.context("clipboard observation unavailable")?;
+    let Some(mut job) = NativeClipboardJob::start(move |authority| {
         let mut backend = WindowsClipboardBackend;
-        backend.write_payload(&payload)
-    })
-    .await
-    .context("clipboard write task panicked")?
+        backend.write_payload_guarded(&payload, Some(expected_sequence), || authority.check())
+    })? else {
+        bail!("clipboard_busy");
+    };
+    loop {
+        if let Some(result) = job.poll()? {
+            return result;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 fn clipboard_payload_from_proto(
@@ -4644,7 +4982,8 @@ fn clipboard_payload_from_proto(
         clipboard_broker_payload::Payload::Text(text) => {
             Some(core_clipboard::ClipboardPayload::Text(text))
         }
-        clipboard_broker_payload::Payload::ImageBmp(image_bmp) => {
+        clipboard_broker_payload::Payload::ImageBmp(image_bmp)
+        | clipboard_broker_payload::Payload::ImagePng(image_bmp) => {
             Some(core_clipboard::ClipboardPayload::Image(image_bmp))
         }
     }
@@ -4657,7 +4996,11 @@ fn clipboard_payload_to_proto(payload: core_clipboard::ClipboardPayload) -> Clip
                 clipboard_broker_payload::Payload::Text(text)
             }
             core_clipboard::ClipboardPayload::Image(image_bmp) => {
-                clipboard_broker_payload::Payload::ImageBmp(image_bmp)
+                if image_bmp.starts_with(core_clipboard::images::PNG_SIGNATURE) {
+                    clipboard_broker_payload::Payload::ImagePng(image_bmp)
+                } else {
+                    clipboard_broker_payload::Payload::ImageBmp(image_bmp)
+                }
             }
         }),
     }

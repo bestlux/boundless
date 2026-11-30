@@ -51,6 +51,7 @@ impl AppState {
             config_path: Arc::new(config_path),
             config: Arc::new(RwLock::new(config)),
             clipboard: Arc::new(ClipboardState::default()),
+            shell_files: Arc::new(Mutex::new(shell_file_ops::ShellFileState::default())),
             pairing: Arc::new(PairingState::default()),
             transport: Arc::new(TransportState::default()),
             paired_testing: Arc::new(paired_testing::PairedTestingState::default()),

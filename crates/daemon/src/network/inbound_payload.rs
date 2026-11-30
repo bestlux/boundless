@@ -88,6 +88,9 @@ pub(super) async fn enqueue_clipboard_image_payload(
 ) {
     let size_bytes = data.len();
     if let Err(error) = state.enqueue_remote_clipboard_image(peer_id, data).await {
+        state
+            .set_clipboard_status("rejected", "policy_or_validation")
+            .await;
         warn!(
             peer_id = %peer_id,
             error = ?error,

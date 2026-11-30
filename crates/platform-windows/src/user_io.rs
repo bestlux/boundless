@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+mod drag_staging;
+pub use drag_staging::OwnedDragStaging;
+
 /// Synchronous publication with atomic no-overwrite semantics. Call inside
 /// `UserIoLease::run_sync`; the operation does not change thread authority.
 pub fn publish_without_replace(source: &Path, destination: &Path) -> Result<()> {
@@ -123,6 +126,54 @@ impl UserIoLease {
         #[cfg(not(windows))]
         {
             anyhow::bail!("user known folders are only resolved here on Windows")
+        }
+    }
+
+    pub async fn default_drag_staging_dir(&self) -> Result<PathBuf> {
+        #[cfg(windows)]
+        {
+            let lease = self.inner.clone();
+            self.run_sync(move || {
+                lease
+                    .known_folder(true)
+                    .map(|path| path.join("Boundless").join("drag-staging"))
+            })
+            .await
+        }
+        #[cfg(not(windows))]
+        {
+            anyhow::bail!("user known folders are only resolved here on Windows")
+        }
+    }
+
+    // Drop cannot await. The captured authority still applies on the cleanup
+    // worker, including when the last owner is dropped outside a Tokio runtime.
+    fn spawn_cleanup<F>(&self, operation: F)
+    where
+        F: FnOnce() -> Result<()> + Send + 'static,
+    {
+        #[cfg(windows)]
+        let lease = self.inner.clone();
+        let cleanup = move || {
+            #[cfg(windows)]
+            let _impersonation = match lease.enter() {
+                Ok(guard) => guard,
+                Err(error) => {
+                    tracing::warn!(%error, "drag staging cleanup has no remaining user authority");
+                    return;
+                }
+            };
+            if let Err(error) = operation() {
+                tracing::warn!(%error, "drag staging cleanup left an owned temporary file");
+            }
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(cleanup);
+        } else if let Err(error) = std::thread::Builder::new()
+            .name("boundless-drag-cleanup".into())
+            .spawn(cleanup)
+        {
+            tracing::warn!(%error, "drag staging cleanup worker could not start");
         }
     }
 
@@ -602,9 +653,19 @@ mod windows {
         }
 
         fn fixture_junction(link: &Path, target: &Path) {
-            use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-            use windows_sys::Win32::System::IO::DeviceIoControl;
+            use std::os::windows::fs::OpenOptionsExt;
             std::fs::create_dir(link).expect("junction fixture directory");
+            let handle = std::fs::OpenOptions::new()
+                .access_mode(0x40000000)
+                .custom_flags(0x02000000 | 0x00200000)
+                .open(link)
+                .expect("open fixture junction");
+            set_fixture_junction(&handle, target).expect("create fixture junction");
+        }
+
+        fn set_fixture_junction(handle: &std::fs::File, target: &Path) -> std::io::Result<()> {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::IO::DeviceIoControl;
             let target = std::fs::canonicalize(target).expect("fixture target");
             let target = target.to_string_lossy();
             let print = target.strip_prefix(r"\\?\").unwrap_or(&target);
@@ -628,29 +689,24 @@ mod windows {
             {
                 data.extend_from_slice(&unit.to_le_bytes());
             }
-            let handle = std::fs::OpenOptions::new()
-                .access_mode(0x40000000)
-                .custom_flags(0x02000000 | 0x00200000)
-                .open(link)
-                .expect("open fixture junction");
             let mut returned = 0;
-            assert_ne!(
-                unsafe {
-                    DeviceIoControl(
-                        handle.as_raw_handle(),
-                        0x000900a4,
-                        data.as_ptr().cast(),
-                        data.len() as u32,
-                        ptr::null_mut(),
-                        0,
-                        &mut returned,
-                        ptr::null_mut(),
-                    )
-                },
-                0,
-                "create fixture junction: {}",
-                std::io::Error::last_os_error()
-            );
+            if unsafe {
+                DeviceIoControl(
+                    handle.as_raw_handle(),
+                    0x000900a4,
+                    data.as_ptr().cast(),
+                    data.len() as u32,
+                    ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
         }
 
         #[tokio::test]
@@ -691,6 +747,78 @@ mod windows {
             assert!(!protected.join("new.txt").exists());
             assert!(!protected.join("final.txt").exists());
             std::fs::remove_dir(junction).expect("remove fixture junction itself");
+        }
+
+        #[tokio::test]
+        async fn drag_staging_rejects_junction_ancestry_without_touching_target() {
+            let fixture = Fixture::new();
+            let target = fixture.0.join("target");
+            std::fs::create_dir(&target).expect("target fixture");
+            std::fs::write(target.join("user-file.txt"), b"preserve user file")
+                .expect("existing target file");
+            let junction = fixture.0.join("redirected");
+            fixture_junction(&junction, &target);
+            let lease = UserIoLease::capture(None).await.expect("fixture user");
+            assert!(
+                OwnedDragStaging::create(lease, junction.clone(), "report.txt".into())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
+            assert_eq!(
+                std::fs::read(target.join("user-file.txt")).unwrap(),
+                b"preserve user file"
+            );
+            std::fs::remove_dir(junction).expect("remove only the fixture junction");
+        }
+
+        #[tokio::test]
+        async fn drag_staging_respects_restricted_authority_and_preserves_on_revoked_cleanup() {
+            use std::sync::atomic::Ordering;
+            let fixture = Fixture::new();
+            let lease = restricted_lease();
+            let protected = fixture.0.join("protected");
+            std::fs::create_dir(&protected).unwrap();
+            set_fixture_acl(&protected, false);
+            assert!(
+                OwnedDragStaging::create(lease.clone(), protected.clone(), "report.txt".into())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_dir(protected).unwrap().count(), 0);
+            // The restricted fixture token also lacks permission to list some
+            // real ancestors, which staging deliberately refuses to bypass.
+            let lease = UserIoLease::capture(None).await.expect("fixture user");
+            let (stage, mut file) = OwnedDragStaging::create(
+                lease.clone(),
+                fixture.0.join("staging"),
+                "report.txt".into(),
+            )
+            .await
+            .expect("allowed user staging");
+            std::io::Write::write_all(&mut file, b"owned user payload").unwrap();
+            drop(file);
+            stage.publish().await.unwrap();
+            let directory = stage.final_path().parent().unwrap().to_path_buf();
+            let retained = fixture.0.join("retained-stage");
+            lease.inner.revoked.store(true, Ordering::Release);
+            drop(stage);
+            // The guard prevents rename until the cleanup worker has run (and
+            // refused its revoked token), so preservation is checked afterwards.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if std::fs::rename(&directory, &retained).is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("revoked cleanup released its guards");
+            assert_eq!(
+                std::fs::read(retained.join("report.txt")).unwrap(),
+                b"owned user payload"
+            );
         }
 
         #[test]
