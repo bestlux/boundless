@@ -416,6 +416,7 @@ impl AppState {
                 .await;
             }
             if report.enqueued {
+                self.input_broker.notify_input_ready();
                 self.notify_input_inject_wake("incoming_frame");
                 self.record_input_inject_queued(
                     peer_id,

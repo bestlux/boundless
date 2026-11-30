@@ -1636,8 +1636,7 @@ async fn run_input_broker_session(
         return Ok(BrokerSessionEnd::NotNeeded);
     }
     inject_batches.begin_delivery_epoch(&attach.delivery_epoch)?;
-    let broker_token = attach.broker_token;
-    let delivery_epoch = attach.delivery_epoch;
+    let broker_token = &attach.broker_token;
 
     elevated_input_controller.request_resume();
 
@@ -1656,7 +1655,7 @@ async fn run_input_broker_session(
     let (loop_result, session_end) = supervise_input_exchange(
         input_broker_exchange_loop(
             &mut input_client,
-            &broker_token,
+            &attach,
             &mut pump,
             &mut injected_state,
             inject_batches,
@@ -1718,8 +1717,8 @@ async fn run_input_broker_session(
         let detached = tokio::time::timeout(
             INPUT_BROKER_CLEANUP_RPC_TIMEOUT,
             client.detach_input_broker(InputBrokerDetachRequest {
-                broker_token,
-                delivery_epoch,
+                broker_token: attach.broker_token,
+                delivery_epoch: attach.delivery_epoch,
                 acked_inject_batch_id: inject_batches.acked_batch_id(),
                 reset_input_session,
             }),
@@ -1919,13 +1918,15 @@ fn is_input_release(event: &core_input::InputEvent) -> bool {
 
 async fn input_broker_exchange_loop(
     client: &mut ControlPlaneServiceClient<Channel>,
-    broker_token: &str,
+    attach: &InputBrokerAttachReply,
     pump: &mut HookInputPump,
     injected_state: &mut InjectedInputState,
     inject_batches: &mut BrokerInjectBatchState,
     safety_unlock: &mut SafetyUnlockReconciler,
     pause_rx: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
+    let broker_token = attach.broker_token.as_str();
+    let mut receiver_wake = BrokerReceiverWake::new(attach.receiver_wake_supported);
     let mut injected_frame_count = 0u32;
     let mut inject_failure_count = 0u32;
     let mut capture_forwarding = BrokerCaptureForwardingGate::default();
@@ -2104,7 +2105,11 @@ async fn input_broker_exchange_loop(
         } else {
             INPUT_BROKER_IDLE_POLL
         };
-        tokio::time::sleep(poll).await;
+        receiver_wake
+            .wait_until_exchange(poll, inject_batches.backpressure_active(), |generation| {
+                wait_for_input_broker_ready(client.clone(), broker_token, generation)
+            })
+            .await;
     }
 }
 
@@ -2354,6 +2359,7 @@ mod input_broker_tests {
             message: String::new(),
             protocol_revision: 0,
             delivery_epoch: String::new(),
+            receiver_wake_supported: false,
         };
 
         let error = validate_input_broker_attach_revision(&old_daemon_reply)

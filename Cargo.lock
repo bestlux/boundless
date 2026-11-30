@@ -767,8 +767,10 @@ dependencies = [
 name = "boundless-tray"
 version = "5.1.0"
 dependencies = [
+ "adapter-ipc-grpc",
  "anyhow",
  "app-services",
+ "boundless-daemon",
  "clap",
  "control-plane-client",
  "core-clipboard",

@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod input_broker_wake;
+#[cfg(windows)]
 mod native_clipboard_job;
 #[cfg(windows)]
 mod session_display;
@@ -315,9 +317,16 @@ mod windows_app {
 
     include!("input_broker.rs");
     include!("shell_file_broker.rs");
+    use crate::input_broker_wake::{BrokerReceiverWake, wait_for_input_broker_ready};
     use crate::native_clipboard_job::NativeClipboardJob;
 
     include!("service_recovery.rs");
+
+    #[cfg(test)]
+    mod input_broker_wake_benchmark {
+        use super::*;
+        include!("input_broker_wake_benchmark.rs");
+    }
 
     #[cfg(test)]
     #[allow(dead_code)]

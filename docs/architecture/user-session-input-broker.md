@@ -152,7 +152,15 @@ Incoming (peer frame -> local injection):
 1. Peer transport routes frames through the unchanged `InputRouter`
    owner/policy checks into the pending inject queue.
 2. While a fresh broker is attached, the service inject loop leaves the queue
-   alone. `ExchangeInputBroker` drains up to 64 frames only when no earlier
+   for the tray. When the service advertises receiver wake support at attach,
+   the tray can keep one `WaitInputBrokerReady` request outstanding alongside
+   its ordinary exchanges. A queued or coalesced arrival advances a generation
+   scoped to this attachment. A changed generation lets the tray request its
+   next exchange early. The wait carries no input, extends no lease and requires
+   the same verified process incarnation and token at entry and completion.
+   Pause, detach and replacement invalidate the old wait. A quiet wait expires
+   after 250 ms and can be renewed independently of the ordinary poll.
+   `ExchangeInputBroker` drains up to 64 frames only when no earlier
    batch is in flight, re-checks `input_injection_allowed_for_peer` per frame,
    assigns a batch ID, and retains that batch until its exact acknowledgment.
 3. The broker injects frames in FIFO order with `SendInput` in the user session.
@@ -408,9 +416,13 @@ in-memory implementation measurements, not end-to-end input-latency budgets;
 compare the same build profile and host, and retain physical latency evidence
 separately.
 
-- Poll-based exchange (8 ms active / 40 ms idle) adds up to one poll interval
-  of latency per direction; a streaming exchange is a candidate follow-up if
-  two-PC latency evidence warrants it.
+- The tray keeps its 8 ms active / 40 ms idle poll for outgoing capture,
+  heartbeat and recovery. A readiness error restores that schedule for the
+  attachment. An older revision-9 service omits the optional capability and
+  an older tray ignores it. During native backpressure the tray uses the
+  ordinary poll to revalidate and retry. The [local receiver-wake benchmark](../validation/receiver-wake-2026-11-30.md)
+  measures the service and tray exchange. Physical two-PC timing and escape
+  tests remain open.
 - Input queues and delivery evidence remain in memory. Same-process transient
   recovery preserves exact receipts/suffixes; a replacement process deliberately
   loses uncertain payload and requires explicit local sharing opt-in. Hard daemon

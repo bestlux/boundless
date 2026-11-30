@@ -23,17 +23,18 @@ use ipc_api::boundless::v1::{
     FileTransferActionRequest, FileTransferConfigReply, FileTransferInfo, FileTransferSetRequest,
     HotkeySetRequest, HotkeyTriggerRequest, ImportTrustBundleRequest, InputBrokerAttachReply,
     InputBrokerAttachRequest, InputBrokerDetachRequest, InputBrokerExchangeReply,
-    InputBrokerExchangeRequest, InputBrokerInjectFrame, InputCaptureTargetReply,
-    InputCaptureTargetRequest, InputHandoffConfigReply, InputHandoffSetRequest, InputOwnerReply,
-    InputOwnerRequest, InputRuntimeStatusReply, LayoutReply, LayoutSetRequest,
-    NearbyJoinStartRequest, NearbyJoinStatusReply, NearbyJoinStatusRequest,
-    NearbyPairingCompletionReply, NearbyPairingDecisionRequest, NearbyPairingRequestInfo,
-    NearbyRequestCodeStartReply, NearbyRequestCodeStartRequest, NearbySubmitCodeRequest,
-    OperationReply, PairCreateCodeReply, PairCreateCodeRequest, PairJoinReply, PairJoinRequest,
-    PeerInfo, PeerListReply, RemovePeerRequest, RotateTrustRequest, SafeResetRequest,
-    SendClipboardImageRequest, SendClipboardTextRequest, SendFileRequest, SendInputKeyRequest,
-    SendInputMoveRequest, StatusReply, StatusRequest, TransportEvent, TransportEventsReply,
-    TrustBundleReply, UiSnapshotReply, clipboard_broker_payload,
+    InputBrokerExchangeRequest, InputBrokerInjectFrame, InputBrokerReadyReply,
+    InputBrokerReadyRequest, InputCaptureTargetReply, InputCaptureTargetRequest,
+    InputHandoffConfigReply, InputHandoffSetRequest, InputOwnerReply, InputOwnerRequest,
+    InputRuntimeStatusReply, LayoutReply, LayoutSetRequest, NearbyJoinStartRequest,
+    NearbyJoinStatusReply, NearbyJoinStatusRequest, NearbyPairingCompletionReply,
+    NearbyPairingDecisionRequest, NearbyPairingRequestInfo, NearbyRequestCodeStartReply,
+    NearbyRequestCodeStartRequest, NearbySubmitCodeRequest, OperationReply, PairCreateCodeReply,
+    PairCreateCodeRequest, PairJoinReply, PairJoinRequest, PeerInfo, PeerListReply,
+    RemovePeerRequest, RotateTrustRequest, SafeResetRequest, SendClipboardImageRequest,
+    SendClipboardTextRequest, SendFileRequest, SendInputKeyRequest, SendInputMoveRequest,
+    StatusReply, StatusRequest, TransportEvent, TransportEventsReply, TrustBundleReply,
+    UiSnapshotReply, clipboard_broker_payload,
     control_plane_service_server::{ControlPlaneService, ControlPlaneServiceServer},
 };
 
@@ -872,11 +873,31 @@ impl ControlPlaneService for ControlPlaneApi {
             .map_err(|error| Status::internal(format!("attach input broker: {error:#}")))?;
         Ok(Response::new(InputBrokerAttachReply {
             accepted: reply.accepted,
+            receiver_wake_supported: reply.accepted,
             broker_token: reply.broker_token,
             message: reply.message,
             protocol_revision: reply.protocol_revision,
             delivery_epoch: reply.delivery_epoch,
         }))
+    }
+
+    async fn wait_input_broker_ready(
+        &self,
+        request: Request<InputBrokerReadyRequest>,
+    ) -> Result<Response<InputBrokerReadyReply>, Status> {
+        let verified_client = verified_control_client(&request);
+        let request = request.into_inner();
+        let generation = self
+            .app
+            .wait_input_broker_ready(app_commands::InputBrokerReadyCommand {
+                verified_client,
+                broker_token: request.broker_token,
+                after_generation: request.after_generation,
+            })
+            .await
+            .map_err(|_| Status::internal("input broker wait failed"))?
+            .ok_or_else(|| Status::permission_denied("input broker wait unavailable"))?;
+        Ok(Response::new(InputBrokerReadyReply { generation }))
     }
 
     async fn exchange_input_broker(

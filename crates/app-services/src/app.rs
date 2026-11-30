@@ -132,6 +132,10 @@ pub trait ControlPlaneApp: Send + Sync {
         &self,
         command: InputBrokerAttachCommand,
     ) -> Result<InputBrokerAttachSnapshot>;
+    async fn wait_input_broker_ready(
+        &self,
+        command: crate::commands::InputBrokerReadyCommand,
+    ) -> Result<Option<u64>>;
     async fn exchange_input_broker(
         &self,
         command: InputBrokerExchangeCommand,

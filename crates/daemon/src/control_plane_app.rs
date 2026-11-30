@@ -7,14 +7,14 @@ use app_services::{
         ClipboardBrokerExchangeCommand, DiagnosticsDumpCommand, DiagnosticsDumpReply,
         FeatureSetCommand, FileTransferActionCommand, HotkeySetCommand, HotkeyTriggerCommand,
         ImportTrustBundleCommand, InputBrokerAttachCommand, InputBrokerDetachCommand,
-        InputBrokerExchangeCommand, InputCaptureTargetCommand, InputCaptureTargetReply,
-        InputOwnerCommand, InputOwnerReply, LayoutReply, LayoutSetCommand, NearbyJoinStartCommand,
-        NearbyJoinStatusCommand, NearbyPairingDecisionCommand, NearbyRequestCodeCommand,
-        NearbySubmitCodeCommand, OperationReply, PairJoinCommand, PairJoinReply, PairingCodeReply,
-        PairingCodeRequest, RemovePeerCommand, RotateTrustCommand, SafeResetCommand,
-        SendClipboardImageCommand, SendClipboardTextCommand, SendFileCommand, SendInputKeyCommand,
-        SendInputMoveCommand, SetAntiIdleConfigCommand, SetFileTransferConfigCommand,
-        SetInputHandoffConfigCommand,
+        InputBrokerExchangeCommand, InputBrokerReadyCommand, InputCaptureTargetCommand,
+        InputCaptureTargetReply, InputOwnerCommand, InputOwnerReply, LayoutReply, LayoutSetCommand,
+        NearbyJoinStartCommand, NearbyJoinStatusCommand, NearbyPairingDecisionCommand,
+        NearbyRequestCodeCommand, NearbySubmitCodeCommand, OperationReply, PairJoinCommand,
+        PairJoinReply, PairingCodeReply, PairingCodeRequest, RemovePeerCommand, RotateTrustCommand,
+        SafeResetCommand, SendClipboardImageCommand, SendClipboardTextCommand, SendFileCommand,
+        SendInputKeyCommand, SendInputMoveCommand, SetAntiIdleConfigCommand,
+        SetFileTransferConfigCommand, SetInputHandoffConfigCommand,
     },
     diagnostics::{
         DiagnosticExportOptions, ServiceDiagnosticSnapshot, build_online_bundle,
@@ -640,6 +640,20 @@ impl ControlPlaneApp for DaemonControlPlaneApp {
             protocol_revision: outcome.protocol_revision,
             delivery_epoch: outcome.delivery_epoch,
         })
+    }
+
+    async fn wait_input_broker_ready(
+        &self,
+        command: InputBrokerReadyCommand,
+    ) -> Result<Option<u64>> {
+        Ok(self
+            .state
+            .wait_input_broker_ready(
+                broker_client_identity(command.verified_client),
+                &command.broker_token,
+                command.after_generation,
+            )
+            .await)
     }
 
     async fn exchange_input_broker(

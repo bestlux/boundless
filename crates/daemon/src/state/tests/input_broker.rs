@@ -49,6 +49,119 @@ async fn route_broker_test_events(
 }
 
 #[tokio::test]
+async fn receiver_wake_retains_arrivals_without_consuming_input_or_renewing_the_lease() {
+    let (state, root) = service_mode_broker_state("boundless-receiver-wake").await;
+    let peer = join_connected_peer(&state).await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(attach.accepted);
+    let token = &attach.broker_token;
+    let relay = state.input_broker_relay();
+    let last_exchange = relay.last_exchange_at_for_test();
+    let wheel = vec![InputEvent::MouseWheel {
+        delta_x: 0,
+        delta_y: 120,
+    }];
+    route_broker_test_events(&state, &peer, 1, wheel.clone()).await;
+    assert_eq!(
+        state
+            .wait_input_broker_ready(allowed_client(), token, 0)
+            .await,
+        Some(1)
+    );
+
+    // Poll the first wait before issuing the duplicate and enqueuing new work.
+    let (wake, ()) = tokio::join!(
+        biased;
+        state.wait_input_broker_ready(allowed_client(), token, 1),
+        async {
+            assert_eq!(
+                state.wait_input_broker_ready(allowed_client(), token, 1).await,
+                None
+            );
+            route_broker_test_events(&state, &peer, 2, wheel).await;
+        }
+    );
+    assert_eq!(wake, Some(2));
+    assert!(state.input_inject_wake_signal().take_pending());
+    assert_eq!(state.pending_inject_input_frame_count().await, 2);
+    assert!(relay.inflight_inject_batch().is_none());
+    // A pending payload alone must not cause a hot loop after its generation
+    // has been observed. The bounded idle reply returns the same cursor.
+    assert_eq!(
+        state
+            .wait_input_broker_ready(allowed_client(), token, 2)
+            .await,
+        Some(2)
+    );
+    assert_eq!(relay.last_exchange_at_for_test(), last_exchange);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn receiver_wake_rejects_foreign_stale_replaced_and_paused_attachments() {
+    let (state, root) = service_mode_broker_state("boundless-receiver-wake-auth").await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    assert!(attach.accepted);
+    let token = &attach.broker_token;
+    for client in [
+        None,
+        verified_client(ALLOWED_USER_SID, 0),
+        verified_client(OTHER_USER_SID, 2),
+        restarted_client(),
+    ] {
+        assert_eq!(state.wait_input_broker_ready(client, token, 1).await, None);
+    }
+    assert_eq!(
+        state
+            .wait_input_broker_ready(allowed_client(), "wrong", 1)
+            .await,
+        None
+    );
+
+    let (old_wait, replacement) = tokio::join!(
+        biased;
+        state.wait_input_broker_ready(allowed_client(), token, 0),
+        state.attach_input_broker(allowed_client(), "reattach".into(), true)
+    );
+    assert!(replacement.accepted);
+    assert_eq!(old_wait, None);
+    let token = &replacement.broker_token;
+    let (paused_wait, ()) = tokio::join!(
+        biased;
+        state.wait_input_broker_ready(allowed_client(), token, 0),
+        async {
+            let paused = state.exchange_input_broker(
+                allowed_client(),
+                token,
+                InputBrokerExchangeObservations {
+                    input_paused: true,
+                    ..Default::default()
+                }
+            ).await;
+            assert!(paused.accepted);
+            assert_eq!(state.wait_input_broker_ready(allowed_client(), token, 1).await, None);
+            assert!(state.exchange_input_broker(allowed_client(), token, Default::default()).await.accepted);
+        }
+    );
+    assert_eq!(paused_wait, None, "resume cannot revive a pre-pause wait");
+    let relay = state.input_broker_relay();
+    let (expired, ()) = tokio::join!(
+        biased;
+        state.wait_input_broker_ready(allowed_client(), token, 0),
+        async {
+            relay.expire_attachment_for_test();
+            relay.notify_input_ready();
+        }
+    );
+    assert_eq!(expired, None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn broker_local_activity_renews_anti_idle_without_forwarding_or_injection_feedback() {
     let (state, root) = service_mode_broker_state("boundless-broker-local-activity").await;
     state

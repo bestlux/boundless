@@ -482,6 +482,19 @@ message InputBrokerAttachReply {
   string message = 3;
   uint32 protocol_revision = 4;
   string delivery_epoch = 5;
+  bool receiver_wake_supported = 6;
+}
+
+// A readiness hint for this attachment. Only the ordinary exchange can
+// authorize, deliver or acknowledge input. Older trays can keep polling.
+message InputBrokerReadyRequest {
+  string broker_token = 1;
+  uint64 after_generation = 2;
+}
+
+message InputBrokerReadyReply {
+  // An unchanged generation means the bounded wait timed out.
+  uint64 generation = 1;
 }
 
 message InputBrokerExchangeRequest {
@@ -755,6 +768,7 @@ service ControlPlaneService {
   rpc ApproveNearbyPairingRequest(NearbyPairingDecisionRequest) returns (OperationReply);
   rpc RejectNearbyPairingRequest(NearbyPairingDecisionRequest) returns (OperationReply);
   rpc AttachInputBroker(InputBrokerAttachRequest) returns (InputBrokerAttachReply);
+  rpc WaitInputBrokerReady(InputBrokerReadyRequest) returns (InputBrokerReadyReply);
   rpc ExchangeInputBroker(InputBrokerExchangeRequest) returns (InputBrokerExchangeReply);
   rpc ExchangeClipboardBroker(ClipboardBrokerExchangeRequest) returns (ClipboardBrokerExchangeReply);
   rpc DetachInputBroker(InputBrokerDetachRequest) returns (OperationReply);

@@ -706,6 +706,18 @@ impl AppState {
         }
     }
 
+    pub async fn wait_input_broker_ready(
+        &self,
+        verified_client: Option<InputBrokerClientIdentity>,
+        broker_token: &str,
+        after_generation: u64,
+    ) -> Option<u64> {
+        let process = verified_client?.process_identity()?;
+        self.input_broker
+            .wait_input_ready(&process, broker_token, after_generation)
+            .await
+    }
+
     pub async fn exchange_input_broker(
         &self,
         verified_client: Option<InputBrokerClientIdentity>,
