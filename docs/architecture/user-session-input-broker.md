@@ -100,14 +100,12 @@ does not fall back to `runas` or create repeated prompts. Explicit Disable stops
 the helper and asks the authenticated service to revoke the saved choice; a
 failed revocation remains visibly unavailable with the saved choice retained.
 
-MSI uninstall runs the installed helper's exact
-`--remove-persistent-consent` operation under the installer service token after
-service stop and before file removal. That operation accepts only LocalSystem
-in the canonical installed helper and removes only this consent key. The
-condition excludes `UPGRADINGPRODUCTCODE`, so major upgrades retain the choice.
-Cleanup failure fails uninstall. If a later uninstall action rolls back after
-consent was already removed, the safe result is disabled administrator input;
-the user must explicitly enable it again. Consent is not restored by rollback.
+Windows Installer owns removal of the fixed 64-bit
+`HKLM\SOFTWARE\Boundless\AdministratorInput` key. The input helper component
+schedules this registry operation only on a full uninstall. Repair and major
+upgrades preserve the saved choice. A clean installation with no opt-in can
+uninstall without creating a consent key. The installed helper is used only
+for administrator input and its associated consent flow.
 
 Focused tests cover caller/session/incarnation rejection, fresh-broker and pause
 gates, protected descriptor ownership, no-prompt resume selection, suspended

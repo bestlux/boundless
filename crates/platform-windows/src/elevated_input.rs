@@ -463,10 +463,6 @@ struct HelperArgs {
 }
 
 pub async fn run_helper() -> Result<()> {
-    let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if arguments.len() == 1 && arguments[0] == "--remove-persistent-consent" {
-        return crate::admin_input::remove_consent_for_uninstall();
-    }
     let args = HelperArgs::parse();
     validate_launch_shape(&args)?;
     let helper = current_process_identity().context("resolve elevated injector identity")?;

@@ -35,9 +35,9 @@ use windows_sys::Win32::{
     System::{
         Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
         Registry::{
-            HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY,
-            REG_DWORD, REG_OPTION_NON_VOLATILE, RRF_RT_REG_DWORD, RegCloseKey, RegCreateKeyExW,
-            RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetKeySecurity, RegSetValueExW,
+            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_DWORD,
+            REG_OPTION_NON_VOLATILE, RRF_RT_REG_DWORD, RegCloseKey, RegCreateKeyExW, RegGetValueW,
+            RegOpenKeyExW, RegSetKeySecurity, RegSetValueExW,
         },
         RemoteDesktop::WTSQueryUserToken,
         Services::{
@@ -322,45 +322,6 @@ pub(crate) fn write_consent(sid: &str, enabled: bool) -> Result<()> {
     if result != 0 {
         return Err(std::io::Error::from_raw_os_error(result as i32))
             .context("save administrator-input choice");
-    }
-    Ok(())
-}
-
-/// MSI calls this exact operation under its service token on a real uninstall.
-/// Upgrade removal deliberately does not invoke it, preserving the user's choice.
-pub(crate) fn remove_consent_for_uninstall() -> Result<()> {
-    let identity = current_process_identity()?;
-    if identity.user_sid != "S-1-5-18"
-        || identity.session_id != 0
-        || !canonical_paths_equal(
-            &identity.image_path,
-            &expected_boundless_image("boundless-input-injector.exe")?,
-        )?
-    {
-        bail!("only the installed MSI service context may remove persistent input consent");
-    }
-    let mut key = ptr::null_mut();
-    let result = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            wide(r"SOFTWARE\Boundless").as_ptr(),
-            0,
-            KEY_ALL_ACCESS | KEY_WOW64_64KEY,
-            &mut key,
-        )
-    };
-    if result == ERROR_FILE_NOT_FOUND {
-        return Ok(());
-    }
-    if result != 0 {
-        return Err(std::io::Error::from_raw_os_error(result as i32))
-            .context("open uninstall consent parent");
-    }
-    let key = RegistryKey(key);
-    let result = unsafe { RegDeleteTreeW(key.0, wide("AdministratorInput").as_ptr()) };
-    if result != 0 && result != ERROR_FILE_NOT_FOUND {
-        return Err(std::io::Error::from_raw_os_error(result as i32))
-            .context("remove administrator-input consent");
     }
     Ok(())
 }

@@ -51,3 +51,5 @@ These runs used Windows build 26300, Rust 1.100.0 and release test executable SH
 ## Two-PC test package
 
 The private Windows x64 package uses version **5.2.4** so it upgrades the earlier private 5.2.3 installation. Implementation commit `562f91e` and packaging commit `1deca82` differ only in changelog and version metadata. The installer ZIP is in `artifacts/local-packages/5.2.4-receiver-wake/`. Its SHA-256 is `ce9b3e8f5bf7fa9573fcb0f02f2e44183800af84cc4a0850e9ba6a01cfd1a175`. Extract the same ZIP on both PCs and run `Install.cmd` from the intended user's desktop. [Two-PC comparison card](receiver-wake-two-pc.txt)
+
+During integration, the hosted Windows runner successfully upgraded 5.1.0 and repaired the candidate, then hit MSI error 1722 when the helper attempted to remove administrator-input consent on uninstall. The integrated installer delegates removal of that registry key to Windows Installer. The private ZIP above predates the correction. [Integration PR](https://github.com/bestlux/boundless/pull/161)

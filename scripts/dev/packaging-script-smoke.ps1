@@ -96,15 +96,21 @@ $packageWxsText = Get-Content -LiteralPath $packageWxs -Raw
 [xml]$adminConsentPackage = $packageWxsText
 $adminConsentNamespaces = [System.Xml.XmlNamespaceManager]::new($adminConsentPackage.NameTable)
 $adminConsentNamespaces.AddNamespace('w', 'http://wixtoolset.org/schemas/v4/wxs')
-$adminConsentAction = $adminConsentPackage.SelectSingleNode('//w:CustomAction[@Id="RemoveAdministratorInputConsent"]', $adminConsentNamespaces)
-$adminConsentSequence = $adminConsentPackage.SelectSingleNode('//w:InstallExecuteSequence/w:Custom[@Action="RemoveAdministratorInputConsent"]', $adminConsentNamespaces)
+$adminConsentData = @{}
+$adminConsentCells = $adminConsentPackage.SelectNodes('//w:CustomTable[@Id="Wix4RemoveRegistryKeyEx"]/w:Row[w:Data[@Column="RemoveRegistryKeyEx" and @Value="RemoveAdministratorInputConsent"]]/w:Data', $adminConsentNamespaces)
+foreach ($cell in $adminConsentCells) { $adminConsentData.Add($cell.Column, $cell.Value) }
+if ($adminConsentData['Component_'] -cne 'BoundlessInputInjectorPayloadComponent' -or
+    $adminConsentData['Root'] -ne '2' -or $adminConsentData['Key'] -cne 'SOFTWARE\Boundless\AdministratorInput' -or
+    $adminConsentData['InstallMode'] -ne '2' -or $adminConsentData['Condition'] -cne 'REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE') {
+    throw 'Administrator input consent cleanup must target only the machine consent key on full uninstall outside an upgrade.'
+}
+$adminConsentAction = $adminConsentPackage.SelectSingleNode('//w:CustomAction[@Id="ScheduleAdministratorInputConsentRemoval"]', $adminConsentNamespaces)
+$adminConsentSequence = $adminConsentPackage.SelectSingleNode('//w:InstallExecuteSequence/w:Custom[@Action="ScheduleAdministratorInputConsentRemoval"]', $adminConsentNamespaces)
 if ($null -eq $adminConsentAction -or $null -eq $adminConsentSequence -or
-    $adminConsentAction.FileRef -cne 'InputInjectorBinaryFile' -or
-    $adminConsentAction.ExeCommand -cne '--remove-persistent-consent' -or
-    $adminConsentAction.Execute -cne 'deferred' -or $adminConsentAction.Impersonate -cne 'no' -or
-    $adminConsentAction.Return -cne 'check' -or $adminConsentSequence.Before -cne 'RemoveFiles' -or
-    $adminConsentSequence.Condition -cne 'REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE') {
-    throw 'Administrator input consent cleanup must use the installed helper only on real uninstall, before file removal, under the MSI service token.'
+    $adminConsentAction.BinaryRef -cne 'Wix4UtilCA_X64' -or $adminConsentAction.DllEntry -cne 'WixRemoveRegistryKeysEx' -or
+    $adminConsentAction.Execute -cne 'immediate' -or $adminConsentAction.Return -cne 'check' -or
+    $adminConsentSequence.Before -cne 'RemoveRegistryValues') {
+    throw 'Administrator input consent cleanup requires the checked WiX registry scheduler before MSI removes registry values.'
 }
 if ($packageWxsText -notmatch 'AllowSameVersionUpgrades="yes"') {
     throw "Package.wxs must allow same-version dogfood upgrades."

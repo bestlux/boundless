@@ -1014,6 +1014,9 @@ $installLog = Join-Path $OutputRoot "install.log"
 $upgradeLog = Join-Path $OutputRoot "upgrade.log"
 $repairLog = Join-Path $OutputRoot "repair.log"
 $uninstallLog = Join-Path $OutputRoot "uninstall.log"
+$consentRegistryKey = 'HKEY_LOCAL_MACHINE\SOFTWARE\Boundless\AdministratorInput'
+$consentPath = "Registry::$consentRegistryKey"
+$consentMarker = 'BoundlessInstallerSmokeDisabled'
 
 $currentUserStartupShortcutPath = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::Startup)) "Boundless.lnk"
 $commonStartupShortcutPath = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonStartup)) "Boundless.lnk"
@@ -1108,6 +1111,9 @@ try {
         }
     }
 
+    # Exercise preservation through install/upgrade and repair with a value
+    # that cannot authorize input. The application looks up actual user SIDs.
+    [Microsoft.Win32.Registry]::SetValue($consentRegistryKey, $consentMarker, 0, 'DWord')
     if (-not [string]::IsNullOrWhiteSpace($PreviousInstallerPath)) {
         $helperArgs = @{
             HelperPath = $installHelperPath
@@ -1389,6 +1395,9 @@ try {
     }
 
     $serviceRunningBeforeUninstall = (Get-BoundlessService).Status.ToString() -eq "Running"
+    if ((Get-ItemPropertyValue -LiteralPath $consentPath -Name $consentMarker -ErrorAction Stop) -ne 0) {
+        throw 'The disabled consent marker did not survive installation and repair.'
+    }
 
     $uninstallExitCode = Invoke-MsiExec -ArgumentList @("/x", $InstallerPath, "/qn", "/norestart") -LogPath $uninstallLog
 
@@ -1416,6 +1425,18 @@ try {
     if (Test-InstallerEvidencePresent) {
         throw "Uninstall left machine-wide installer evidence under HKLM\Software\Boundless\Installer."
     }
+    if (Test-Path -LiteralPath $consentPath) {
+        throw 'Uninstall left the administrator-input consent key on the machine.'
+    }
+
+    # A clean installation with no opt-in must also uninstall successfully.
+    $null = Invoke-MsiExec -ArgumentList (@('/i', $InstallerPath, '/qn', '/norestart') + $msiInstallProperties) -LogPath (Join-Path $OutputRoot 'no-consent-install.log')
+    if (Test-Path -LiteralPath $consentPath) {
+        throw 'A fresh installation unexpectedly created administrator-input consent.'
+    }
+    $null = Invoke-MsiExec -ArgumentList @('/x', $InstallerPath, '/qn', '/norestart') -LogPath (Join-Path $OutputRoot 'no-consent-uninstall.log')
+    Wait-ForNoBoundlessProcesses
+    Wait-ForPathRemoval -Path $installRoot
 
     $summary = [ordered]@{
         installer_path = $InstallerPath
@@ -1484,6 +1505,8 @@ try {
         post_uninstall_service_removed = $true
         post_uninstall_program_files_root_removed = $true
         post_uninstall_service_binary_removed = $true
+        administrator_input_consent_key_removed = $true
+        no_consent_uninstall_passed = $true
         status = "passed"
     }
     $summary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutputRoot "installer-smoke.json") -Encoding utf8
