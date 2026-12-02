@@ -10,7 +10,7 @@ use platform_windows::clipboard_backend::WindowsClipboardBackend;
 
 use crate::{
     runtime_tasks::{RuntimeTaskOwner, RuntimeTaskShutdown, RuntimeTaskSpec},
-    state::{AppState, PendingRemoteClipboardPayload},
+    state::{AppState, ClipboardSharingPolicy, PendingRemoteClipboardPayload},
 };
 
 const CLIPBOARD_TICK: Duration = Duration::from_millis(200);
@@ -30,6 +30,12 @@ enum ClipboardRuntimeMode {
     BrokerUnavailable,
 }
 
+#[derive(Default)]
+struct ClipboardObservation {
+    policy_generation: Option<u64>,
+    sequence: Option<u64>,
+}
+
 trait ClipboardRuntimeState {
     async fn set_clipboard_status(&self, _status: &str, _reason: &str) {}
     fn clipboard_runtime_mode(&self) -> ClipboardRuntimeMode {
@@ -47,7 +53,8 @@ trait ClipboardRuntimeState {
     async fn queue_local_clipboard_payload_for_connected_peers(
         &self,
         payload: ClipboardPayload,
-    ) -> Result<bool>;
+        policy: &ClipboardSharingPolicy,
+    ) -> Result<()>;
 }
 
 impl ClipboardRuntimeState for AppState {
@@ -82,17 +89,11 @@ impl ClipboardRuntimeState for AppState {
     async fn queue_local_clipboard_payload_for_connected_peers(
         &self,
         payload: ClipboardPayload,
-    ) -> Result<bool> {
-        match payload {
-            ClipboardPayload::Text(text) => {
-                self.queue_local_clipboard_text_for_connected_peers(text)
-                    .await
-            }
-            ClipboardPayload::Image(image_bmp) => {
-                self.queue_local_clipboard_image_for_connected_peers(image_bmp)
-                    .await
-            }
-        }
+        policy: &ClipboardSharingPolicy,
+    ) -> Result<()> {
+        self.queue_local_clipboard_payload_with_policy(payload, policy)
+            .await?;
+        Ok(())
     }
 }
 
@@ -115,24 +116,28 @@ pub fn start(state: AppState) {
 async fn run(state: AppState) -> Result<()> {
     let mut backend = clipboard_backend();
     let mut ticker = time::interval(CLIPBOARD_TICK);
-    let mut last_sequence: Option<u64> = None;
+    let mut observation = ClipboardObservation::default();
 
     loop {
         ticker.tick().await;
-        tick_clipboard_runtime(&state, backend.as_mut(), &mut last_sequence).await;
+        // A completed toggle must cover an in-progress native read or apply,
+        // including its subsequent admission or retry.
+        let policy = state.clipboard_sharing_policy().await;
+        tick_clipboard_runtime(&state, backend.as_mut(), &mut observation, &policy).await;
     }
 }
 
 async fn tick_clipboard_runtime<S: ClipboardRuntimeState>(
     state: &S,
     backend: &mut dyn ClipboardBackend,
-    last_sequence: &mut Option<u64>,
+    observation: &mut ClipboardObservation,
+    policy: &ClipboardSharingPolicy,
 ) {
-    if state.clipboard_runtime_mode() != ClipboardRuntimeMode::Direct {
+    if !policy.enabled || state.clipboard_runtime_mode() != ClipboardRuntimeMode::Direct {
         return;
     }
     drain_remote_queue(state, backend).await;
-    poll_local_clipboard(state, backend, last_sequence).await;
+    poll_local_clipboard(state, backend, observation, policy).await;
 }
 
 async fn drain_remote_queue<S: ClipboardRuntimeState>(
@@ -150,20 +155,29 @@ async fn drain_remote_queue<S: ClipboardRuntimeState>(
 async fn poll_local_clipboard<S: ClipboardRuntimeState>(
     state: &S,
     backend: &mut dyn ClipboardBackend,
-    last_sequence: &mut Option<u64>,
+    observation: &mut ClipboardObservation,
+    policy: &ClipboardSharingPolicy,
 ) {
-    let sequence = backend.sequence_number();
-    if let Some(sequence) = sequence
-        && *last_sequence == Some(sequence)
-    {
+    let Some(sequence) = backend.sequence_number() else {
+        return;
+    };
+    if observation.policy_generation != Some(policy.generation) {
+        // The clipboard may still contain a copy from while sharing was off,
+        // even if both toggles happened between two polls. Start at the
+        // current sequence without opening it.
+        observation.policy_generation = Some(policy.generation);
+        observation.sequence = Some(sequence);
+        return;
+    }
+    if observation.sequence == Some(sequence) {
         return;
     }
 
     match backend.read_payload() {
         Ok(Some(payload)) => {
-            *last_sequence = sequence;
+            observation.sequence = Some(sequence);
             if let Err(error) = state
-                .queue_local_clipboard_payload_for_connected_peers(payload)
+                .queue_local_clipboard_payload_for_connected_peers(payload, policy)
                 .await
             {
                 state
@@ -173,7 +187,7 @@ async fn poll_local_clipboard<S: ClipboardRuntimeState>(
             }
         }
         Ok(None) => {
-            *last_sequence = sequence;
+            observation.sequence = Some(sequence);
         }
         Err(error) => {
             let rejection = error
@@ -185,7 +199,7 @@ async fn poll_local_clipboard<S: ClipboardRuntimeState>(
                         .map(core_clipboard::ClipboardReadRejection::from)
                 });
             if let Some(rejection) = rejection {
-                *last_sequence = sequence;
+                observation.sequence = Some(sequence);
                 state
                     .set_clipboard_status("rejected", rejection.reason())
                     .await;
@@ -367,7 +381,13 @@ mod tests {
         });
         let mut first = MemoryClipboardBackend::default();
         let mut other = MemoryClipboardBackend::default();
-        tick_clipboard_runtime(&state, &mut first, &mut None).await;
+        tick_clipboard_runtime(
+            &state,
+            &mut first,
+            &mut ClipboardObservation::default(),
+            &ClipboardSharingPolicy::new(true),
+        )
+        .await;
         assert_eq!(
             first.read_payload().unwrap(),
             Some(ClipboardPayload::Text("synthetic".into()))
@@ -382,18 +402,62 @@ mod tests {
     async fn clipboard_reader_retries_busy_sequence_but_consumes_invalid_images() {
         let state = FakeRuntimeState::default();
         let mut backend = FakeClipboardBackend::new(Arc::new(Mutex::new(Vec::new())))
-            .with_sequence_values([Some(1), Some(1), Some(2), Some(2)])
+            .with_sequence_values([Some(0), Some(1), Some(1), Some(2), Some(2)])
             .with_read_results([
                 Err(anyhow!("clipboard busy")),
                 Ok(Some(ClipboardPayload::Text("retry".into()))),
                 Err(core_clipboard::ImageValidationError::InvalidImage.into()),
             ]);
-        let mut last_sequence = None;
-        for _ in 0..4 {
-            tick_clipboard_runtime(&state, &mut backend, &mut last_sequence).await;
+        let mut observation = ClipboardObservation::default();
+        let policy = ClipboardSharingPolicy::new(true);
+        for _ in 0..5 {
+            tick_clipboard_runtime(&state, &mut backend, &mut observation, &policy).await;
         }
         assert_eq!(backend.read_calls, 3);
-        assert_eq!(last_sequence, Some(2));
+        assert_eq!(observation.sequence, Some(2));
+    }
+
+    #[tokio::test]
+    async fn disabled_direct_tick_does_not_access_clipboard_or_take_remote_work() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let state = FakeRuntimeState::with_log(log.clone());
+        state.push_remote(PendingRemoteClipboardPayload {
+            peer_id: "fixture".into(),
+            payload: ClipboardPayload::Text("remote".into()),
+            hash: core_clipboard::text_hash_hex("remote"),
+            retry_count: 0,
+        });
+        let mut backend = FakeClipboardBackend::new(log.clone());
+        let mut observation = ClipboardObservation::default();
+        let policy = ClipboardSharingPolicy::new(false);
+        for _ in 0..2 {
+            tick_clipboard_runtime(&state, &mut backend, &mut observation, &policy).await;
+        }
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(state.remote_queue_snapshot().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn off_on_between_ticks_waits_for_a_fresh_copy_after_sequence_is_available() {
+        let state = FakeRuntimeState::default();
+        let mut policy = ClipboardSharingPolicy::new(true);
+        let mut observation = ClipboardObservation::default();
+        let fresh = ClipboardPayload::Text("fresh copy".into());
+        let mut backend = FakeClipboardBackend::new(Arc::new(Mutex::new(Vec::new())))
+            .with_sequence_values([Some(40), None, Some(41), Some(41), Some(42)])
+            .with_read_results([Ok(Some(fresh.clone()))]);
+        tick_clipboard_runtime(&state, &mut backend, &mut observation, &policy).await;
+
+        // Sequence 41 was copied while sharing was off. Both committed
+        // policy changes precede the next timer tick.
+        policy.generation += 2;
+        for _ in 0..3 {
+            tick_clipboard_runtime(&state, &mut backend, &mut observation, &policy).await;
+            assert_eq!(backend.read_calls, 0);
+        }
+        tick_clipboard_runtime(&state, &mut backend, &mut observation, &policy).await;
+        assert_eq!(backend.read_calls, 1);
+        assert_eq!(*state.local_payloads.lock().unwrap(), vec![fresh]);
     }
 
     #[derive(Default)]
@@ -488,7 +552,8 @@ mod tests {
         async fn queue_local_clipboard_payload_for_connected_peers(
             &self,
             payload: ClipboardPayload,
-        ) -> Result<bool> {
+            _policy: &ClipboardSharingPolicy,
+        ) -> Result<()> {
             self.log.lock().expect("log").push(format!(
                 "state.queue_local:{}",
                 clipboard_payload_kind(&payload)
@@ -497,7 +562,7 @@ mod tests {
                 .lock()
                 .expect("local payloads")
                 .push(payload);
-            Ok(true)
+            Ok(())
         }
     }
 
@@ -592,9 +657,10 @@ mod tests {
         state.push_remote(remote.clone());
         let mut backend = FakeClipboardBackend::new(log)
             .with_write_results([Err(anyhow!("clipboard busy")), Ok(())]);
-        let mut last_sequence = None;
+        let policy = ClipboardSharingPolicy::new(true);
+        let mut observation = ClipboardObservation::default();
 
-        tick_clipboard_runtime(&state, &mut backend, &mut last_sequence).await;
+        tick_clipboard_runtime(&state, &mut backend, &mut observation, &policy).await;
 
         assert_eq!(backend.writes, vec![remote.payload.clone()]);
         let queued = state.remote_queue_snapshot();
@@ -612,7 +678,7 @@ mod tests {
             "failed remote apply must not be marked applied"
         );
 
-        tick_clipboard_runtime(&state, &mut backend, &mut last_sequence).await;
+        tick_clipboard_runtime(&state, &mut backend, &mut observation, &policy).await;
 
         assert_eq!(
             backend.writes,
@@ -638,9 +704,13 @@ mod tests {
         let mut backend = FakeClipboardBackend::new(log.clone())
             .with_sequence_values([Some(10)])
             .with_read_results([Ok(Some(ClipboardPayload::Text("local".to_string())))]);
-        let mut last_sequence = Some(8);
+        let policy = ClipboardSharingPolicy::new(true);
+        let mut observation = ClipboardObservation {
+            policy_generation: Some(policy.generation),
+            sequence: Some(8),
+        };
 
-        tick_clipboard_runtime(&state, &mut backend, &mut last_sequence).await;
+        tick_clipboard_runtime(&state, &mut backend, &mut observation, &policy).await;
 
         let log = log.lock().expect("log").clone();
         let remote_write = log
@@ -685,10 +755,11 @@ mod tests {
                 Err(anyhow!("clipboard busy")),
                 Ok(()),
             ]);
-        let mut last_sequence = None;
+        let policy = ClipboardSharingPolicy::new(true);
+        let mut observation = ClipboardObservation::default();
 
         for _ in 0..MAX_REMOTE_CLIPBOARD_APPLY_RETRIES {
-            tick_clipboard_runtime(&state, &mut backend, &mut last_sequence).await;
+            tick_clipboard_runtime(&state, &mut backend, &mut observation, &policy).await;
         }
 
         let queued_before_drop = state.remote_queue_snapshot();
@@ -702,7 +773,7 @@ mod tests {
             "retry count should advance each failed tick"
         );
 
-        tick_clipboard_runtime(&state, &mut backend, &mut last_sequence).await;
+        tick_clipboard_runtime(&state, &mut backend, &mut observation, &policy).await;
 
         assert!(
             state.remote_queue_snapshot().is_empty(),
@@ -729,9 +800,10 @@ mod tests {
         let mut backend = FakeClipboardBackend::new(log.clone())
             .with_sequence_values([Some(10)])
             .with_read_results([Ok(Some(ClipboardPayload::Text("local".to_string())))]);
-        let mut last_sequence = Some(8);
+        let policy = ClipboardSharingPolicy::new(true);
+        let mut observation = ClipboardObservation::default();
 
-        tick_clipboard_runtime(&state, &mut backend, &mut last_sequence).await;
+        tick_clipboard_runtime(&state, &mut backend, &mut observation, &policy).await;
 
         assert_eq!(
             state.remote_queue_snapshot().len(),
@@ -763,9 +835,10 @@ mod tests {
         let mut backend = FakeClipboardBackend::new(Arc::new(Mutex::new(Vec::new())))
             .with_sequence_values([Some(11)])
             .with_read_results([Ok(Some(ClipboardPayload::Text("local".to_string())))]);
-        let mut last_sequence = Some(10);
+        let policy = ClipboardSharingPolicy::new(true);
+        let mut observation = ClipboardObservation::default();
 
-        tick_clipboard_runtime(&state, &mut backend, &mut last_sequence).await;
+        tick_clipboard_runtime(&state, &mut backend, &mut observation, &policy).await;
 
         assert_eq!(
             backend.read_calls, 0,

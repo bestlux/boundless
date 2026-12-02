@@ -33,6 +33,10 @@ pub struct ShellFileReceiptReport {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ShellFileExchangeReply {
     pub accepted: bool,
+    #[serde(default)]
+    pub sharing_enabled: bool,
+    #[serde(default)]
+    pub policy_generation: Option<u64>,
     pub status: String,
     pub active_peer_id: Option<String>,
     pub receipt: Option<ShellFileReceipt>,

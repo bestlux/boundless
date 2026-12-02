@@ -18,9 +18,18 @@ pub fn sequence_number() -> Option<u64> {
 }
 
 pub fn read_selection() -> Result<(u64, FileSelection)> {
+    read_selection_inner(None)
+}
+
+pub fn read_selection_at_sequence(expected: u64) -> Result<(u64, FileSelection)> {
+    read_selection_inner(Some(expected))
+}
+
+fn read_selection_inner(expected: Option<u64>) -> Result<(u64, FileSelection)> {
     let _guard =
         clipboard_win::Clipboard::new_attempts(1).map_err(|_| anyhow::anyhow!("clipboard_busy"))?;
     let sequence = sequence_number().ok_or_else(|| anyhow::anyhow!("clipboard_unavailable"))?;
+    crate::clipboard_backend::validate_observed_sequence(expected, sequence)?;
     let marker = clipboard_win::register_format(RECEIPT_FORMAT)
         .ok_or_else(|| anyhow::anyhow!("clipboard_format_unavailable"))?
         .get();

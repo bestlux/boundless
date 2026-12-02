@@ -7,10 +7,9 @@ pub mod boundless {
 pub mod broker_events;
 pub mod client_identity;
 
-/// Exact protocol revision for the out-of-process input broker contract.
-/// Protobuf's default zero represents an unversioned/older peer and is always
-/// rejected; tray and daemon must negotiate this value before local locking.
-pub const INPUT_BROKER_PROTOCOL_REVISION: u32 = 9;
+/// The tray and daemon must agree on this revision before any desktop broker
+/// starts. Revision 10 requires clipboard policy preflight before local reads.
+pub const INPUT_BROKER_PROTOCOL_REVISION: u32 = 10;
 
 /// Exact protocol revision for the dedicated elevated input injector.
 pub const INPUT_INJECTOR_PROTOCOL_REVISION: u32 = 1;
@@ -49,6 +48,7 @@ mod tests {
             local_sequence_valid: true,
             local_sequence: 1,
             local_read_status: 0,
+            policy_generation: Some(u64::MAX),
         };
         let reply = ClipboardBrokerExchangeReply {
             accepted: true,

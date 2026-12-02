@@ -2,13 +2,15 @@ use chrono::Utc;
 use peer_transport::MAX_CLIPBOARD_TEXT_BYTES;
 use tracing::{info, warn};
 
-use crate::state::{AppState, TransportEventRecord};
+use crate::state::{AppState, ClipboardSharingPolicy, TransportEventRecord};
+use core_clipboard::ClipboardPayload;
 
 use super::codec::input_event_from_wire;
 use super::*;
 
 pub(super) async fn handle_clipboard_text_message(
     state: &AppState,
+    policy: &ClipboardSharingPolicy,
     authenticated_peer_id: &str,
     remote_peer_id: Option<&str>,
     machine_id: String,
@@ -39,8 +41,13 @@ pub(super) async fn handle_clipboard_text_message(
     }
 
     if let Some(peer_id) = remote_peer_id {
+        let size_bytes = text.len();
         if let Err(error) = state
-            .enqueue_remote_clipboard_text(peer_id, text.clone())
+            .enqueue_remote_clipboard_payload_with_policy(
+                peer_id,
+                ClipboardPayload::Text(text),
+                policy,
+            )
             .await
         {
             warn!(
@@ -51,7 +58,7 @@ pub(super) async fn handle_clipboard_text_message(
         } else {
             info!(
                 peer_id = %peer_id,
-                size_bytes = text.len(),
+                size_bytes,
                 "received clipboard text payload"
             );
         }
@@ -60,6 +67,7 @@ pub(super) async fn handle_clipboard_text_message(
 
 pub(super) async fn handle_clipboard_image_message(
     state: &AppState,
+    policy: &ClipboardSharingPolicy,
     authenticated_peer_id: &str,
     remote_peer_id: Option<&str>,
     machine_id: String,
@@ -75,19 +83,33 @@ pub(super) async fn handle_clipboard_image_message(
     }
 
     if let Some(peer_id) = remote_peer_id {
-        enqueue_clipboard_image_payload(state, peer_id, data, "received clipboard image payload")
-            .await;
+        enqueue_clipboard_image_payload(
+            state,
+            policy,
+            peer_id,
+            data,
+            "received clipboard image payload",
+        )
+        .await;
     }
 }
 
 pub(super) async fn enqueue_clipboard_image_payload(
     state: &AppState,
+    policy: &ClipboardSharingPolicy,
     peer_id: &str,
     data: Vec<u8>,
     success_message: &str,
 ) {
     let size_bytes = data.len();
-    if let Err(error) = state.enqueue_remote_clipboard_image(peer_id, data).await {
+    if let Err(error) = state
+        .enqueue_remote_clipboard_payload_with_policy(
+            peer_id,
+            ClipboardPayload::Image(data),
+            policy,
+        )
+        .await
+    {
         state
             .set_clipboard_status("rejected", "policy_or_validation")
             .await;

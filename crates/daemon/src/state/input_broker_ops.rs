@@ -1,4 +1,6 @@
-use super::input_broker::{InputBrokerAttachment, InputBrokerProcessIdentity, InputBrokerRelay};
+use super::input_broker::{
+    BrokerReadyLane, InputBrokerAttachment, InputBrokerProcessIdentity, InputBrokerRelay,
+};
 use super::*;
 
 pub(crate) const INPUT_BROKER_INJECT_MAX_FRAMES_PER_EXCHANGE: usize = 64;
@@ -34,6 +36,14 @@ pub struct ClipboardBrokerApplyReport {
     pub message: String,
     pub replaced_sequence: Option<u64>,
     pub applied_sequence: Option<u64>,
+}
+
+pub(crate) struct ClipboardBrokerObservation {
+    pub local_payload: Option<ClipboardPayload>,
+    pub local_sequence: Option<u64>,
+    pub apply_report: Option<ClipboardBrokerApplyReport>,
+    pub local_read_status: core_clipboard::ClipboardReadRejection,
+    pub policy_generation: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -535,7 +545,8 @@ impl AppState {
         detached
     }
 
-    pub async fn exchange_clipboard_broker(
+    #[cfg(test)]
+    pub(crate) async fn exchange_clipboard_broker(
         &self,
         verified_client: Option<InputBrokerClientIdentity>,
         broker_token: &str,
@@ -543,6 +554,27 @@ impl AppState {
         local_sequence: Option<u64>,
         apply_report: Option<ClipboardBrokerApplyReport>,
         local_read_status: core_clipboard::ClipboardReadRejection,
+    ) -> ClipboardBrokerExchangeOutcome {
+        let generation = self.clipboard_sharing_policy().await.generation;
+        self.exchange_clipboard_broker_at_generation(
+            verified_client,
+            broker_token,
+            ClipboardBrokerObservation {
+                local_payload,
+                local_sequence,
+                apply_report,
+                local_read_status,
+                policy_generation: Some(generation),
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn exchange_clipboard_broker_at_generation(
+        &self,
+        verified_client: Option<InputBrokerClientIdentity>,
+        broker_token: &str,
+        observation: ClipboardBrokerObservation,
     ) -> ClipboardBrokerExchangeOutcome {
         if let Some(reason) = self.input_broker_client_rejection(&verified_client) {
             self.record_input_broker_rejection("clipboard_exchange", reason)
@@ -571,6 +603,25 @@ impl AppState {
             };
         }
 
+        let ClipboardBrokerObservation {
+            local_payload,
+            local_sequence,
+            apply_report,
+            local_read_status,
+            policy_generation,
+        } = observation;
+        let policy = self.clipboard_sharing_policy().await;
+        if !policy.enabled || policy_generation != Some(policy.generation) {
+            return ClipboardBrokerExchangeOutcome {
+                accepted: true,
+                local_payload_disposition: if local_payload.is_some() {
+                    ClipboardBrokerLocalPayloadDisposition::DeterministicRejected
+                } else {
+                    ClipboardBrokerLocalPayloadDisposition::NotSubmitted
+                },
+                ..Default::default()
+            };
+        }
         let _observation = self.clipboard.observation.lock().await;
         if local_read_status != core_clipboard::ClipboardReadRejection::None {
             self.set_clipboard_status("rejected", local_read_status.reason())
@@ -637,7 +688,7 @@ impl AppState {
                     )
                 }
                 (Some(payload), Some(sequence)) => match self
-                    .queue_local_clipboard_payload_for_connected_peers(payload)
+                    .queue_local_clipboard_payload_with_policy(payload, &policy)
                     .await
                 {
                     Ok(outcome) => {
@@ -714,8 +765,42 @@ impl AppState {
     ) -> Option<u64> {
         let process = verified_client?.process_identity()?;
         self.input_broker
-            .wait_input_ready(&process, broker_token, after_generation)
+            .wait_ready(
+                &process,
+                broker_token,
+                BrokerReadyLane::Input,
+                after_generation,
+            )
             .await
+    }
+
+    pub(crate) fn notify_clipboard_broker_ready(&self) {
+        self.input_broker.notify_clipboard_ready();
+    }
+
+    pub(crate) async fn wait_clipboard_broker_ready(
+        &self,
+        verified_client: Option<InputBrokerClientIdentity>,
+        broker_token: &str,
+        after_generation: u64,
+        wait: bool,
+    ) -> Option<(bool, u64, u64)> {
+        let process = verified_client?.process_identity()?;
+        if wait {
+            self.input_broker
+                .wait_ready(
+                    &process,
+                    broker_token,
+                    BrokerReadyLane::Clipboard,
+                    after_generation,
+                )
+                .await?;
+        }
+        let policy = self.clipboard_sharing_policy().await;
+        let generation = self
+            .input_broker
+            .clipboard_ready_generation(&process, broker_token)?;
+        Some((policy.enabled, policy.generation, generation))
     }
 
     pub async fn exchange_input_broker(

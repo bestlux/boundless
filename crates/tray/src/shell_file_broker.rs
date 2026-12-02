@@ -238,8 +238,47 @@ fn apply_shell_drag_commands(
 }
 
 enum ShellClipboardResult {
-    Read(Result<(u64, platform_windows::shell_clipboard::FileSelection)>),
+    Read {
+        generation: u64,
+        selection: Result<(u64, platform_windows::shell_clipboard::FileSelection)>,
+    },
     Published(Result<u64>),
+}
+
+#[derive(Default)]
+struct ShellSelectionCache {
+    generation: Option<u64>,
+    selection: Option<(u64, platform_windows::shell_clipboard::FileSelection)>,
+}
+
+impl ShellSelectionCache {
+    fn observe_policy(&mut self, generation: Option<u64>, sequence: Option<u64>) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.selection = None;
+        }
+        if generation.is_some() && self.selection.is_none() {
+            self.selection =
+                sequence.map(|n| (n, platform_windows::shell_clipboard::FileSelection::None));
+        }
+    }
+
+    fn read_generation(&self, sequence: u64) -> Option<u64> {
+        self.generation
+            .filter(|_| self.selection.as_ref().is_some_and(|(n, _)| *n != sequence))
+    }
+
+    fn finish_read(
+        &mut self,
+        generation: u64,
+        selection: Result<(u64, platform_windows::shell_clipboard::FileSelection)>,
+    ) {
+        if self.generation == Some(generation)
+            && let Ok(selection) = selection
+        {
+            self.selection = Some(selection);
+        }
+    }
 }
 
 fn gate_shell_drag_capture(
@@ -260,7 +299,7 @@ async fn shell_file_broker_loop(mut client: ControlPlaneServiceClient<Channel>, 
     let mut last_applied = None;
     let mut clipboard_job: Option<NativeClipboardJob<ShellClipboardResult>> = None;
     let mut publishing_id: Option<String> = None;
-    let mut cached_selection = None;
+    let mut cached_selection = ShellSelectionCache::default();
     let mut service = tokio::task::spawn_blocking(|| ShellDragService::start(Vec::new()))
         .await
         .ok()
@@ -291,8 +330,11 @@ async fn shell_file_broker_loop(mut client: ControlPlaneServiceClient<Channel>, 
             if let Some(completed) = completed {
                 clipboard_job = None;
                 match completed {
-                    ShellClipboardResult::Read(result) => {
-                        cached_selection = result.ok();
+                    ShellClipboardResult::Read {
+                        generation,
+                        selection,
+                    } => {
+                        cached_selection.finish_read(generation, selection);
                     }
                     ShellClipboardResult::Published(result) => {
                         if let Some(id) = publishing_id.take()
@@ -315,8 +357,10 @@ async fn shell_file_broker_loop(mut client: ControlPlaneServiceClient<Channel>, 
                 }
             }
         }
-        let sequence = platform_windows::shell_clipboard::sequence_number().unwrap_or_default();
+        let observed_sequence = platform_windows::shell_clipboard::sequence_number();
+        let sequence = observed_sequence.unwrap_or_default();
         let selection = cached_selection
+            .selection
             .as_ref()
             .filter(|(observed, _)| *observed == sequence)
             .map(|(_, selection)| selection.clone())
@@ -340,6 +384,7 @@ async fn shell_file_broker_loop(mut client: ControlPlaneServiceClient<Channel>, 
         };
         let request = ipc_api::boundless::v1::ShellFileBrokerRequest {
             broker_token: token.clone(),
+            policy_generation: cached_selection.generation,
             exchange_json: serde_json::to_string(&exchange).expect("shell request serializes"),
         };
         let result = tokio::time::timeout(
@@ -366,6 +411,20 @@ async fn shell_file_broker_loop(mut client: ControlPlaneServiceClient<Channel>, 
             set_shell_file_status(reply.status);
             break;
         }
+        let generation = reply.policy_generation.filter(|_| reply.sharing_enabled);
+        if cached_selection.generation != generation
+            && let Some(job) = &clipboard_job
+        {
+            job.revoke();
+        }
+        let baselining = generation.is_some()
+            && (cached_selection.generation != generation || cached_selection.selection.is_none());
+        let baseline = if baselining {
+            platform_windows::shell_clipboard::sequence_number()
+        } else {
+            None
+        };
+        cached_selection.observe_policy(generation, baseline);
         report = None;
         pending_drag_events.clear();
         set_shell_file_status(
@@ -379,7 +438,8 @@ async fn shell_file_broker_loop(mut client: ControlPlaneServiceClient<Channel>, 
         }
         if clipboard_job.is_none() {
             let pending_receipt = reply.receipt.filter(|receipt| {
-                last_applied.as_deref() != Some(receipt.transfer_id.as_str())
+                generation.is_some()
+                    && last_applied.as_deref() != Some(receipt.transfer_id.as_str())
                     && receipt.delivery == ShellFileDelivery::Clipboard
             });
             let started = if let Some(receipt) = pending_receipt {
@@ -393,13 +453,16 @@ async fn shell_file_broker_loop(mut client: ControlPlaneServiceClient<Channel>, 
                         ),
                     )
                 })
-            } else if cached_selection
-                .as_ref()
-                .is_none_or(|(observed, _)| *observed != sequence)
+            } else if !baselining
+                && let Some(generation) =
+                    observed_sequence.and_then(|n| cached_selection.read_generation(n))
             {
                 publishing_id = None;
-                NativeClipboardJob::start(|_| {
-                    ShellClipboardResult::Read(platform_windows::shell_clipboard::read_selection())
+                NativeClipboardJob::start(move |authority| ShellClipboardResult::Read {
+                    generation,
+                    selection: authority.check().and_then(|_| {
+                        platform_windows::shell_clipboard::read_selection_at_sequence(sequence)
+                    }),
                 })
             } else {
                 Ok(None)
@@ -417,6 +480,28 @@ async fn shell_file_broker_loop(mut client: ControlPlaneServiceClient<Channel>, 
 #[cfg(test)]
 mod shell_file_broker_tests {
     use super::*;
+
+    #[test]
+    fn file_clipboard_policy_discards_late_selections_and_requires_a_new_copy() {
+        use platform_windows::shell_clipboard::FileSelection;
+        let mut cache = ShellSelectionCache::default();
+        assert!(cache.read_generation(9).is_none());
+        cache.observe_policy(Some(1), Some(10));
+        assert!(cache.read_generation(10).is_none());
+        assert_eq!(cache.read_generation(11), Some(1));
+        cache.observe_policy(None, Some(11));
+        cache.finish_read(1, Ok((11, FileSelection::Single("synthetic.txt".into()))));
+        assert!(cache.selection.is_none());
+        assert!(cache.read_generation(12).is_none());
+        cache.observe_policy(Some(3), None);
+        assert!(cache.read_generation(12).is_none());
+        cache.observe_policy(Some(3), Some(12));
+        assert!(cache.read_generation(12).is_none());
+        assert_eq!(cache.read_generation(13), Some(3));
+        cache.observe_policy(Some(5), Some(13));
+        cache.finish_read(3, Ok((13, FileSelection::Single("stale.txt".into()))));
+        assert!(matches!(cache.selection, Some((13, FileSelection::None))));
+    }
     #[test]
     fn physical_drag_gates_edge_probe_before_ole_admission_without_dropping_remote_motion() {
         let mut forwarding = BrokerCaptureForwardingGate::default();

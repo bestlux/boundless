@@ -660,6 +660,23 @@ message ClipboardBrokerApplyReport {
   optional uint64 applied_sequence = 6;
 }
 
+// A snapshot or bounded wait for a policy transition or incoming clipboard
+// work. Reading this metadata requires the attached desktop broker identity.
+message ClipboardBrokerReadyRequest {
+  string broker_token = 1;
+  uint64 after_generation = 2;
+  bool wait = 3;
+}
+
+message ClipboardBrokerReadyReply {
+  bool accepted = 1;
+  bool sharing_enabled = 2;
+  // Changes on each sharing transition, including an off/on between reads.
+  uint64 policy_generation = 3;
+  // Changes on policy transitions and when remote clipboard work arrives.
+  uint64 generation = 4;
+}
+
 message ClipboardBrokerExchangeRequest {
   string broker_token = 1;
   ClipboardBrokerPayload local_payload = 2;
@@ -667,6 +684,7 @@ message ClipboardBrokerExchangeRequest {
   bool local_sequence_valid = 4;
   uint64 local_sequence = 5;
   ClipboardBrokerLocalReadStatus local_read_status = 6;
+  optional uint64 policy_generation = 7;
 }
 
 enum ClipboardBrokerLocalReadStatus {
@@ -770,6 +788,7 @@ service ControlPlaneService {
   rpc AttachInputBroker(InputBrokerAttachRequest) returns (InputBrokerAttachReply);
   rpc WaitInputBrokerReady(InputBrokerReadyRequest) returns (InputBrokerReadyReply);
   rpc ExchangeInputBroker(InputBrokerExchangeRequest) returns (InputBrokerExchangeReply);
+  rpc WaitClipboardBrokerReady(ClipboardBrokerReadyRequest) returns (ClipboardBrokerReadyReply);
   rpc ExchangeClipboardBroker(ClipboardBrokerExchangeRequest) returns (ClipboardBrokerExchangeReply);
   rpc DetachInputBroker(InputBrokerDetachRequest) returns (OperationReply);
 }
@@ -778,6 +797,7 @@ service ControlPlaneService {
 message ShellFileBrokerRequest {
   string broker_token = 1;
   string exchange_json = 2;
+  optional uint64 policy_generation = 3;
 }
 message ShellFileBrokerReply {
   string exchange_json = 1;

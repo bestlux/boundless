@@ -57,6 +57,7 @@ struct BrokerCaptureBatch {
 
 #[derive(Debug, Default)]
 struct ClipboardBrokerState {
+    sharing_generation: Option<u64>,
     local_read_status: core_clipboard::ClipboardReadRejection,
     last_sequence: Option<u64>,
     pending_local_payload: Option<PendingLocalClipboardPayload>,
@@ -938,6 +939,19 @@ impl InjectedInputState {
 }
 
 impl ClipboardBrokerState {
+    fn observe_sharing_policy(&mut self, generation: Option<u64>) {
+        if self.sharing_generation != generation {
+            self.sharing_generation = generation;
+            self.last_sequence = None;
+            self.pending_local_payload = None;
+            self.unread_newer_sequence = None;
+            self.local_read_status = core_clipboard::ClipboardReadRejection::None;
+            // The service retired its deliveries in the old epoch. A delayed
+            // same-hash receipt must never acknowledge a later delivery.
+            self.apply_report = None;
+        }
+    }
+
     fn should_read_sequence(&self, sequence: u64) -> bool {
         self.last_sequence != Some(sequence)
             && self
@@ -4319,6 +4333,122 @@ mod input_broker_tests {
         assert!(state.apply_report_for_request().is_none());
     }
 
+    #[tokio::test]
+    async fn sharing_policy_gates_native_reads_drops_retries_and_baselines_each_epoch() {
+        use std::cell::Cell;
+        struct Clipboard {
+            sequence: Cell<u64>,
+            observations: Cell<u32>,
+            reads: Cell<u32>,
+        }
+        impl TrayClipboardBackend for Clipboard {
+            async fn sequence_number(&self) -> Result<u64> {
+                self.observations.set(self.observations.get() + 1);
+                Ok(self.sequence.get())
+            }
+            async fn read_payload(
+                &self,
+                approved_sequence: u64,
+            ) -> Result<Option<core_clipboard::ClipboardPayload>> {
+                if self.sequence.get() != approved_sequence {
+                    return Err(
+                        platform_windows::clipboard_backend::ClipboardSequenceChanged.into(),
+                    );
+                }
+                self.reads.set(self.reads.get() + 1);
+                Ok(Some(core_clipboard::ClipboardPayload::Text(
+                    "synthetic".into(),
+                )))
+            }
+            async fn write_payload(
+                &self,
+                _: ClipboardBrokerPayload,
+                _: Option<u64>,
+            ) -> Result<(u64, u64)> {
+                unreachable!()
+            }
+        }
+        let backend = Clipboard {
+            sequence: Cell::new(9),
+            observations: Cell::new(0),
+            reads: Cell::new(0),
+        };
+        let mut state = ClipboardBrokerState::default();
+        let reply = |epoch: Option<u64>| {
+            Ok(ipc_api::boundless::v1::ClipboardBrokerReadyReply {
+                accepted: true,
+                sharing_enabled: epoch.is_some(),
+                policy_generation: epoch.unwrap_or_default(),
+                ..Default::default()
+            })
+        };
+        observe_authorized_clipboard(&mut state, &backend, async { reply(None) })
+            .await
+            .unwrap();
+        assert_eq!(backend.observations.get(), 0);
+        observe_authorized_clipboard(&mut state, &backend, async { reply(Some(1)) })
+            .await
+            .unwrap();
+        assert_eq!(backend.reads.get(), 0, "attachment only records a baseline");
+        backend.sequence.set(10);
+        observe_authorized_clipboard(&mut state, &backend, async { reply(Some(1)) })
+            .await
+            .unwrap();
+        assert_eq!(state.local_sequence_for_request(), Some(10));
+        state.stage_apply_report(ClipboardBrokerApplyReport {
+            hash: "receipt".into(),
+            ..Default::default()
+        });
+        observe_authorized_clipboard(&mut state, &backend, async { reply(None) })
+            .await
+            .unwrap();
+        assert!(state.local_payload_for_request().is_none());
+        assert!(state.apply_report_for_request().is_none());
+        backend.sequence.set(11);
+        observe_authorized_clipboard(&mut state, &backend, async { reply(None) })
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.observations.get(),
+            3,
+            "disabled broker never touches the backend"
+        );
+        observe_authorized_clipboard(&mut state, &backend, async { reply(Some(3)) })
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.reads.get(),
+            1,
+            "disabled copy stays private after enabling"
+        );
+        backend.sequence.set(12);
+        observe_authorized_clipboard(&mut state, &backend, async { reply(Some(3)) })
+            .await
+            .unwrap();
+        assert_eq!(state.local_sequence_for_request(), Some(12));
+        backend.sequence.set(13);
+        observe_authorized_clipboard(&mut state, &backend, async { reply(Some(5)) })
+            .await
+            .unwrap();
+        assert_eq!(backend.reads.get(), 2);
+        assert!(state.local_payload_for_request().is_none());
+        backend.sequence.set(14);
+        let (_, race) = observe_authorized_clipboard(&mut state, &backend, async {
+            // Windows copied a new value after the counter was sampled. This
+            // may have happened after the daemon issued this grant and disabled.
+            backend.sequence.set(15);
+            reply(Some(5))
+        })
+        .await
+        .unwrap();
+        assert!(race.error.is_none() && race.suppress_remote_apply);
+        assert_eq!(backend.reads.get(), 2, "the newer value has no read grant");
+        observe_authorized_clipboard(&mut state, &backend, async { reply(None) })
+            .await
+            .unwrap();
+        assert!(state.local_payload_for_request().is_none());
+    }
+
     #[test]
     fn injected_state_synthesizes_releases_for_shutdown() {
         let mut state = InjectedInputState::new(WindowsNumLockState::new(false));
@@ -4763,20 +4893,144 @@ fn ready_helper_allows_direct_drain(status: &ElevatedInputControllerStatus) -> b
 }
 
 async fn clipboard_broker_supervisor_loop(
-    mut client: ControlPlaneServiceClient<Channel>,
+    client: ControlPlaneServiceClient<Channel>,
     broker_token: String,
 ) {
+    let local_wake = std::sync::Arc::new(tokio::sync::Notify::new());
+    let changed = local_wake.clone();
+    // Window registration waits for its message thread. Keep that startup
+    // work off the single-threaded runtime that also services input.
+    let _listener = tokio::task::spawn_blocking(move || {
+        platform_windows::clipboard_backend::ClipboardChangeListener::start(move || changed.notify_one())
+    })
+    .await
+    .context("clipboard notification thread failed")
+    .and_then(|listener| listener)
+    .inspect_err(|error| eprintln!("boundless clipboard notifications unavailable: {error:#}"));
+    run_clipboard_broker(client, broker_token, DesktopClipboard, local_wake, true).await;
+}
+
+trait TrayClipboardBackend {
+    async fn sequence_number(&self) -> Result<u64>;
+    async fn read_payload(
+        &self,
+        expected_sequence: u64,
+    ) -> Result<Option<core_clipboard::ClipboardPayload>>;
+    async fn write_payload(
+        &self,
+        payload: ClipboardBrokerPayload,
+        expected_sequence: Option<u64>,
+    ) -> Result<(u64, u64)>;
+}
+
+struct DesktopClipboard;
+
+impl TrayClipboardBackend for DesktopClipboard {
+    async fn sequence_number(&self) -> Result<u64> {
+        WindowsClipboardBackend
+            .sequence_number()
+            .context("clipboard sequence unavailable")
+    }
+
+    async fn read_payload(
+        &self,
+        expected_sequence: u64,
+    ) -> Result<Option<core_clipboard::ClipboardPayload>> {
+        tokio::task::spawn_blocking(move || {
+            WindowsClipboardBackend.read_payload_at_sequence(expected_sequence)
+        })
+        .await
+        .context("clipboard read task panicked")?
+    }
+
+    async fn write_payload(
+        &self,
+        payload: ClipboardBrokerPayload,
+        expected_sequence: Option<u64>,
+    ) -> Result<(u64, u64)> {
+        write_clipboard_payload(payload, expected_sequence).await
+    }
+}
+
+async fn clipboard_broker_readiness(
+    mut client: ControlPlaneServiceClient<Channel>,
+    token: String,
+    after_generation: u64,
+    wait: bool,
+) -> Result<ipc_api::boundless::v1::ClipboardBrokerReadyReply> {
+    let reply = tokio::time::timeout(
+        CLIPBOARD_BROKER_RETRY,
+        client.wait_clipboard_broker_ready(ipc_api::boundless::v1::ClipboardBrokerReadyRequest {
+            broker_token: token,
+            after_generation,
+            wait,
+        }),
+    )
+    .await??
+    .into_inner();
+    if !reply.accepted {
+        bail!("clipboard broker readiness rejected");
+    }
+    Ok(reply)
+}
+
+async fn run_clipboard_broker(
+    mut client: ControlPlaneServiceClient<Channel>,
+    broker_token: String,
+    backend: impl TrayClipboardBackend,
+    local_wake: std::sync::Arc<tokio::sync::Notify>,
+    wake_enabled: bool,
+) {
     let mut state = ClipboardBrokerState::default();
+    let mut pending_wait = None;
     loop {
-        let delay = match clipboard_broker_exchange_once(&mut client, &broker_token, &mut state).await
-        {
-            Ok(()) => CLIPBOARD_BROKER_POLL,
-            Err(error) => {
-                eprintln!("boundless clipboard broker exchange failed: {error:#}");
-                CLIPBOARD_BROKER_RETRY
+        let generation =
+            match clipboard_broker_exchange_once(&mut client, &broker_token, &mut state, &backend)
+                .await
+            {
+                Ok(generation) => generation,
+                Err(error) => {
+                    eprintln!("boundless clipboard broker exchange failed: {error:#}");
+                    tokio::time::sleep(CLIPBOARD_BROKER_RETRY).await;
+                    continue;
+                }
+            };
+        if !wake_enabled {
+            tokio::time::sleep(CLIPBOARD_BROKER_POLL).await;
+            continue;
+        }
+        // Keep one advisory wait across fallback ticks and local copies. Only
+        // the regular exchange can deliver a payload or acknowledge an apply.
+        let (cursor, wait) = pending_wait.get_or_insert_with(|| {
+            (
+                generation,
+                Box::pin(clipboard_broker_readiness(
+                    client.clone(),
+                    broker_token.clone(),
+                    generation,
+                    true,
+                )),
+            )
+        });
+        let fallback = tokio::time::sleep(CLIPBOARD_BROKER_POLL);
+        tokio::pin!(fallback);
+        let changed = tokio::select! {
+            result = wait => {
+                let changed = result.is_ok_and(|reply| reply.generation != *cursor);
+                pending_wait = None;
+                changed
             }
+            _ = local_wake.notified(), if state.sharing_generation.is_some() => true,
+            _ = &mut fallback => true,
         };
-        tokio::time::sleep(delay).await;
+        if !changed {
+            // Back off an empty or failed readiness call while still serving
+            // local notifications. The next pass retries the advisory wait.
+            tokio::select! {
+                _ = local_wake.notified(), if state.sharing_generation.is_some() => {}
+                _ = &mut fallback => {}
+            }
+        }
     }
 }
 
@@ -4784,17 +5038,27 @@ async fn clipboard_broker_exchange_once(
     client: &mut ControlPlaneServiceClient<Channel>,
     broker_token: &str,
     state: &mut ClipboardBrokerState,
-) -> Result<()> {
+    backend: &impl TrayClipboardBackend,
+) -> Result<u64> {
+    let (ready, poll) = observe_authorized_clipboard(
+        state,
+        backend,
+        clipboard_broker_readiness(client.clone(), broker_token.to_owned(), 0, false),
+    )
+    .await?;
+    if state.sharing_generation.is_none() {
+        return Ok(ready.generation);
+    }
     // A busy local clipboard must not block apply reports or inbound payloads.
     // Preserve the unread sequence, complete this exchange, then surface the
     // local error so the supervisor uses its bounded retry delay.
-    let poll = stage_clipboard_payload_if_changed(state).await;
     let local_payload = state.local_payload_for_request();
     let local_sequence = state.local_sequence_for_request();
     let local_payload_submitted = local_payload.is_some();
     let reply = client
         .exchange_clipboard_broker(ClipboardBrokerExchangeRequest {
             broker_token: broker_token.to_string(),
+            policy_generation: state.sharing_generation,
             local_payload: local_payload.map(clipboard_payload_to_proto),
             apply_report: state.apply_report_for_request(),
             local_sequence_valid: local_sequence.is_some(),
@@ -4844,7 +5108,19 @@ async fn clipboard_broker_exchange_once(
                 "boundless clipboard remote payload deferred because a newer local value is pending"
             );
         } else {
-            let result = write_clipboard_payload(remote_payload, state.last_sequence).await;
+            // An exchange may have spent time transferring a large image. Ask
+            // again before starting the native write with its sequence guard.
+            let current =
+                clipboard_broker_readiness(client.clone(), broker_token.to_owned(), 0, false)
+                    .await?;
+            let generation = current.sharing_enabled.then_some(current.policy_generation);
+            if state.sharing_generation != generation {
+                state.observe_sharing_policy(generation);
+                return Ok(current.generation);
+            }
+            let result = backend
+                .write_payload(remote_payload, state.last_sequence)
+                .await;
             state.stage_apply_report(ClipboardBrokerApplyReport {
                 source_peer_id: reply.remote_source_peer_id,
                 hash: reply.remote_hash,
@@ -4866,7 +5142,7 @@ async fn clipboard_broker_exchange_once(
         return Err(error);
     }
 
-    Ok(())
+    Ok(ready.generation)
 }
 
 fn reconcile_local_payload_disposition(
@@ -4909,17 +5185,44 @@ fn should_defer_remote_payload(
         || disposition == ClipboardBrokerLocalPayloadDisposition::TransientRejected
 }
 
+async fn observe_authorized_clipboard(
+    state: &mut ClipboardBrokerState,
+    backend: &impl TrayClipboardBackend,
+    policy: impl std::future::Future<Output = Result<ipc_api::boundless::v1::ClipboardBrokerReadyReply>>,
+) -> Result<(
+    ipc_api::boundless::v1::ClipboardBrokerReadyReply,
+    ClipboardPollOutcome,
+)> {
+    // Sample only the OS counter before asking for a grant. Under OpenClipboard
+    // the backend must still see precisely this counter before fetching bytes.
+    let observed = if state.sharing_generation.is_some() {
+        Some(backend.sequence_number().await)
+    } else {
+        None
+    };
+    let ready = policy.await?;
+    let generation = ready.sharing_enabled.then_some(ready.policy_generation);
+    let same_epoch = state.sharing_generation == generation;
+    state.observe_sharing_policy(generation);
+    let poll = if generation.is_none() {
+        ClipboardPollOutcome::default()
+    } else {
+        let sequence = match observed {
+            Some(observed) if same_epoch => observed,
+            // The first permitted observation only establishes a baseline.
+            _ => backend.sequence_number().await,
+        };
+        stage_clipboard_payload_if_changed(state, backend, sequence).await
+    };
+    Ok((ready, poll))
+}
+
 async fn stage_clipboard_payload_if_changed(
     state: &mut ClipboardBrokerState,
+    backend: &impl TrayClipboardBackend,
+    sequence: Result<u64>,
 ) -> ClipboardPollOutcome {
-    let sequence = match tokio::task::spawn_blocking(|| {
-        let mut backend = WindowsClipboardBackend;
-        backend.sequence_number()
-    })
-    .await
-    .context("clipboard sequence task panicked")
-    .and_then(|sequence| sequence.context("clipboard sequence unavailable"))
-    {
+    let sequence = match sequence {
         Ok(sequence) => sequence,
         Err(error) => {
             return ClipboardPollOutcome {
@@ -4928,20 +5231,16 @@ async fn stage_clipboard_payload_if_changed(
             };
         }
     };
+    if state.last_sequence.is_none() {
+        // Contents may predate attachment, or have been copied while sharing
+        // was off. Only a subsequent change is eligible for a native read.
+        state.last_sequence = Some(sequence);
+    }
     if !state.should_read_sequence(sequence) {
         return ClipboardPollOutcome::default();
     }
 
-    let payload_result = match tokio::task::spawn_blocking(|| {
-        let mut backend = WindowsClipboardBackend;
-        backend.read_payload()
-    })
-    .await
-    .context("clipboard read task panicked")
-    {
-        Ok(result) => result,
-        Err(error) => Err(error),
-    };
+    let payload_result = backend.read_payload(sequence).await;
     let error = match state.stage_local_read_result(sequence, payload_result) {
         Ok(Some(error)) => {
             eprintln!(
@@ -4950,6 +5249,13 @@ async fn stage_clipboard_payload_if_changed(
             None
         }
         Ok(None) => None,
+        // A new copy has its own notification and must earn its own grant.
+        // Drop back into the normal event loop without the I/O-error backoff.
+        Err(error)
+            if error.is::<platform_windows::clipboard_backend::ClipboardSequenceChanged>() =>
+        {
+            None
+        }
         Err(error) => Some(error),
     };
     ClipboardPollOutcome {

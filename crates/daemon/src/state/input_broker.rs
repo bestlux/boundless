@@ -14,6 +14,7 @@ use super::PendingInjectInputFrame;
 /// again. Fail-closed: silence means no interactive input path.
 pub(crate) const INPUT_BROKER_STALE_AFTER: Duration = Duration::from_secs(3);
 const INPUT_BROKER_READY_WAIT: Duration = Duration::from_millis(250);
+const CLIPBOARD_BROKER_READY_WAIT: Duration = Duration::from_secs(2);
 const MAX_BROKER_CAPTURED_EVENTS: usize = 4096;
 const MAX_PENDING_SAFETY_UNLOCKS_PER_CAUSE: u32 = 64;
 
@@ -164,6 +165,7 @@ struct InputBrokerRelayInner {
     allowed_user_sid: Option<String>,
     attachment: Option<InputBrokerAttachment>,
     input_ready: Option<watch::Sender<u64>>,
+    clipboard_ready: Option<watch::Sender<u64>>,
     delivery_process: Option<InputBrokerProcessIdentity>,
     delivered_held_input: DeliveredHeldInput,
     recovery_releases: VecDeque<InputEvent>,
@@ -209,6 +211,12 @@ pub struct InputBrokerRelay {
     inner: Mutex<InputBrokerRelayInner>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BrokerReadyLane {
+    Input,
+    Clipboard,
+}
+
 impl Default for InputBrokerRelay {
     fn default() -> Self {
         Self {
@@ -251,6 +259,7 @@ impl InputBrokerRelay {
         inner.delivery_process = Some(attachment.process.clone());
         inner.attachment = Some(attachment);
         inner.input_ready = (!inner.input_paused).then(|| watch::Sender::new(0));
+        inner.clipboard_ready = Some(watch::Sender::new(0));
         inner.last_exchange_at = Some(Instant::now());
         inner.captured_events.clear();
         inner.safety_unlock_pending = SafetyUnlockCounts::default();
@@ -299,10 +308,17 @@ impl InputBrokerRelay {
         }
     }
 
+    pub(super) fn notify_clipboard_ready(&self) {
+        if let Some(ready) = &self.lock().clipboard_ready {
+            ready.send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+    }
+
     fn ready_for<'a>(
         inner: &'a InputBrokerRelayInner,
         process: &InputBrokerProcessIdentity,
         broker_token: &str,
+        lane: BrokerReadyLane,
     ) -> Option<&'a watch::Sender<u64>> {
         if process.session_id == 0
             || inner.allowed_user_sid.as_ref() != Some(&process.user_sid)
@@ -313,27 +329,35 @@ impl InputBrokerRelay {
         {
             return None;
         }
-        inner.input_ready.as_ref()
+        match lane {
+            BrokerReadyLane::Input => inner.input_ready.as_ref(),
+            BrokerReadyLane::Clipboard => inner.clipboard_ready.as_ref(),
+        }
     }
 
-    pub(crate) async fn wait_input_ready(
+    pub(super) async fn wait_ready(
         &self,
         process: &InputBrokerProcessIdentity,
         broker_token: &str,
+        lane: BrokerReadyLane,
         after_generation: u64,
     ) -> Option<u64> {
         let mut receiver = {
             let inner = self.lock();
-            let ready = Self::ready_for(&inner, process, broker_token)?;
+            let ready = Self::ready_for(&inner, process, broker_token, lane)?;
             if ready.receiver_count() != 0 {
                 return None;
             }
             ready.subscribe()
         };
+        let timeout = match lane {
+            BrokerReadyLane::Input => INPUT_BROKER_READY_WAIT,
+            BrokerReadyLane::Clipboard => CLIPBOARD_BROKER_READY_WAIT,
+        };
         let observed = *receiver.borrow_and_update();
         if observed == after_generation
             && matches!(
-                tokio::time::timeout(INPUT_BROKER_READY_WAIT, receiver.changed()).await,
+                tokio::time::timeout(timeout, receiver.changed()).await,
                 Ok(Err(_))
             )
         {
@@ -342,9 +366,18 @@ impl InputBrokerRelay {
         // Even a previously observed arrival is private to its fresh attachment.
         // A pause followed by resume can rotate the channel under the same token.
         let inner = self.lock();
-        let ready = Self::ready_for(&inner, process, broker_token)?;
+        let ready = Self::ready_for(&inner, process, broker_token, lane)?;
         receiver.has_changed().ok()?;
         Some(*ready.borrow())
+    }
+
+    pub(super) fn clipboard_ready_generation(
+        &self,
+        process: &InputBrokerProcessIdentity,
+        broker_token: &str,
+    ) -> Option<u64> {
+        let inner = self.lock();
+        Some(*Self::ready_for(&inner, process, broker_token, BrokerReadyLane::Clipboard)?.borrow())
     }
 
     /// Hard process replacement has no trustworthy delivery receipt. Preserve
@@ -458,6 +491,7 @@ impl InputBrokerRelay {
         Self::acknowledge_inject_batch_locked(&mut inner, acked_inject_batch_id)?;
         inner.attachment = None;
         inner.input_ready = None;
+        inner.clipboard_ready = None;
         inner.last_exchange_at = None;
         inner.desired_lock_active = false;
         inner.reported_lock_active = false;
@@ -471,6 +505,7 @@ impl InputBrokerRelay {
         let was_attached = inner.attachment.is_some();
         inner.attachment = None;
         inner.input_ready = None;
+        inner.clipboard_ready = None;
         inner.last_exchange_at = None;
         inner.desired_lock_active = false;
         inner.reported_lock_active = false;

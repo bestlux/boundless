@@ -7,7 +7,7 @@ use core_protocol::WireMessage;
 use tokio::io::AsyncWrite;
 use tracing::{info, warn};
 
-use crate::state::{AppState, TransportEventRecord};
+use crate::state::{AppState, ClipboardSharingPolicy, TransportEventRecord};
 use peer_transport::{
     FILE_TRANSFER_INITIAL_CHUNK_CREDITS, InboundClipboardImageTransfer,
     MAX_INBOUND_TRANSFERS_PER_PEER,
@@ -252,12 +252,43 @@ where
     Ok(())
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "clipboard image start needs frame metadata plus transfer tracking state"
 )]
 pub(super) async fn handle_clipboard_image_start(
     state: &AppState,
+    authenticated_peer_id: &str,
+    remote_peer_id: Option<&str>,
+    machine_id: String,
+    transfer_id: String,
+    total_bytes: u64,
+    hash_hex: String,
+    inbound_clipboard_transfers: &mut HashMap<String, InboundClipboardImageTransfer>,
+) -> Result<bool> {
+    let policy = state.clipboard_sharing_policy().await;
+    start_clipboard_image(
+        state,
+        &policy,
+        authenticated_peer_id,
+        remote_peer_id,
+        machine_id,
+        transfer_id,
+        total_bytes,
+        hash_hex,
+        inbound_clipboard_transfers,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "clipboard image start needs policy, frame metadata and transfer tracking state"
+)]
+pub(super) async fn start_clipboard_image(
+    state: &AppState,
+    policy: &ClipboardSharingPolicy,
     authenticated_peer_id: &str,
     remote_peer_id: Option<&str>,
     machine_id: String,
@@ -322,8 +353,12 @@ pub(super) async fn handle_clipboard_image_start(
             peer_id: peer_id.to_string(),
             total_bytes,
             bytes_received: 0,
-            hash_hex,
-            data: Vec::with_capacity(capacity),
+            hash_hex: if policy.enabled {
+                hash_hex
+            } else {
+                String::new()
+            },
+            data: policy.enabled.then(|| Vec::with_capacity(capacity)),
         },
     );
     info!(peer_id = %peer_id, total_bytes, "started inbound clipboard image transfer");
@@ -505,7 +540,9 @@ pub(super) async fn handle_clipboard_image_chunk(
         return Ok(());
     }
 
-    transfer.data.extend_from_slice(&data);
+    if let Some(bytes) = &mut transfer.data {
+        bytes.extend_from_slice(&data);
+    }
     transfer.bytes_received = next_size;
     inbound_clipboard_transfers.insert(transfer_id, transfer);
     Ok(())
@@ -652,13 +689,27 @@ pub(super) async fn handle_file_end(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn handle_clipboard_image_end(
     state: &AppState,
     transfer_id: String,
     inbound_clipboard_transfers: &mut HashMap<String, InboundClipboardImageTransfer>,
 ) -> Result<()> {
-    let Some(transfer) = inbound_clipboard_transfers.remove(&transfer_id) else {
+    let policy = state.clipboard_sharing_policy().await;
+    finish_clipboard_image(state, &policy, transfer_id, inbound_clipboard_transfers).await
+}
+
+pub(super) async fn finish_clipboard_image(
+    state: &AppState,
+    policy: &ClipboardSharingPolicy,
+    transfer_id: String,
+    inbound_clipboard_transfers: &mut HashMap<String, InboundClipboardImageTransfer>,
+) -> Result<()> {
+    let Some(mut transfer) = inbound_clipboard_transfers.remove(&transfer_id) else {
         warn!("received clipboard image end for unknown transfer");
+        return Ok(());
+    };
+    let Some(bytes) = transfer.data.take() else {
         return Ok(());
     };
 
@@ -678,7 +729,7 @@ pub(super) async fn handle_clipboard_image_end(
         return Ok(());
     }
 
-    let payload = ClipboardPayload::Image(transfer.data);
+    let payload = ClipboardPayload::Image(bytes);
     let actual_hash = payload_hash_hex(&payload);
     if actual_hash != transfer.hash_hex {
         record_clipboard_image_rejected(
@@ -699,6 +750,7 @@ pub(super) async fn handle_clipboard_image_end(
     };
     enqueue_clipboard_image_payload(
         state,
+        policy,
         &peer_id,
         image_bmp,
         "received chunked clipboard image payload",

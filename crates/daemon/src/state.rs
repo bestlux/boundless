@@ -92,8 +92,8 @@ mod validation;
 
 pub(crate) use anti_idle_state::AntiIdleRuntimeState;
 use anti_idle_state::AntiIdleState;
-pub(crate) use clipboard_state::PendingRemoteClipboardPayload;
 use clipboard_state::{ClipboardReplayState, ClipboardState, ClipboardSyncState};
+pub(crate) use clipboard_state::{ClipboardSharingPolicy, PendingRemoteClipboardPayload};
 pub(crate) use discovery_state::DiscoveredPeerEndpoint;
 use discovery_state::DiscoveryState;
 pub(crate) use input_broker::{
@@ -101,6 +101,7 @@ pub(crate) use input_broker::{
     CLIPBOARD_USER_SESSION_BROKER_MODE, INPUT_BROKER_BACKEND_MODE, InputBrokerRelay,
     SERVICE_SESSION_UNSUPPORTED_BACKEND_MODE,
 };
+pub(crate) use input_broker_ops::ClipboardBrokerObservation;
 pub use input_broker_ops::{
     ClipboardBrokerApplyReport, ClipboardBrokerExchangeOutcome,
     ClipboardBrokerLocalPayloadDisposition, InputBrokerAttachOutcome, InputBrokerClientIdentity,

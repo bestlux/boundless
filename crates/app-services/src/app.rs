@@ -40,6 +40,7 @@ pub trait ControlPlaneApp: Send + Sync {
         _verified_client: Option<crate::commands::VerifiedControlClient>,
         _broker_token: String,
         _exchange: crate::shell_files::ShellFileExchange,
+        _policy_generation: Option<u64>,
     ) -> Result<crate::shell_files::ShellFileExchangeReply> {
         anyhow::bail!("shell file broker unavailable")
     }
@@ -140,6 +141,10 @@ pub trait ControlPlaneApp: Send + Sync {
         &self,
         command: InputBrokerExchangeCommand,
     ) -> Result<InputBrokerExchangeSnapshot>;
+    async fn wait_clipboard_broker_ready(
+        &self,
+        command: crate::commands::ClipboardBrokerReadyCommand,
+    ) -> Result<Option<crate::queries::ClipboardBrokerReadySnapshot>>;
     async fn exchange_clipboard_broker(
         &self,
         command: ClipboardBrokerExchangeCommand,

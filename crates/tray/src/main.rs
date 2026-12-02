@@ -327,6 +327,11 @@ mod windows_app {
         use super::*;
         include!("input_broker_wake_benchmark.rs");
     }
+    #[cfg(test)]
+    mod clipboard_broker_benchmark {
+        use super::*;
+        include!("clipboard_broker_benchmark.rs");
+    }
 
     #[cfg(test)]
     #[allow(dead_code)]

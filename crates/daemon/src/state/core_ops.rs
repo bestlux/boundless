@@ -46,11 +46,16 @@ impl AppState {
         );
 
         let input_enabled = config.features.get("share_input").copied().unwrap_or(true);
+        let clipboard_enabled = config
+            .features
+            .get("share_clipboard")
+            .copied()
+            .unwrap_or(true);
 
         Ok(Self {
             config_path: Arc::new(config_path),
             config: Arc::new(RwLock::new(config)),
-            clipboard: Arc::new(ClipboardState::default()),
+            clipboard: Arc::new(ClipboardState::new(clipboard_enabled)),
             shell_files: Arc::new(Mutex::new(shell_file_ops::ShellFileState::default())),
             pairing: Arc::new(PairingState::default()),
             transport: Arc::new(TransportState::default()),

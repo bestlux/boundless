@@ -4,17 +4,17 @@ use anyhow::Result;
 use app_services::{
     ControlPlaneApp, SharedControlPlaneApp,
     commands::{
-        ClipboardBrokerExchangeCommand, DiagnosticsDumpCommand, DiagnosticsDumpReply,
-        FeatureSetCommand, FileTransferActionCommand, HotkeySetCommand, HotkeyTriggerCommand,
-        ImportTrustBundleCommand, InputBrokerAttachCommand, InputBrokerDetachCommand,
-        InputBrokerExchangeCommand, InputBrokerReadyCommand, InputCaptureTargetCommand,
-        InputCaptureTargetReply, InputOwnerCommand, InputOwnerReply, LayoutReply, LayoutSetCommand,
-        NearbyJoinStartCommand, NearbyJoinStatusCommand, NearbyPairingDecisionCommand,
-        NearbyRequestCodeCommand, NearbySubmitCodeCommand, OperationReply, PairJoinCommand,
-        PairJoinReply, PairingCodeReply, PairingCodeRequest, RemovePeerCommand, RotateTrustCommand,
-        SafeResetCommand, SendClipboardImageCommand, SendClipboardTextCommand, SendFileCommand,
-        SendInputKeyCommand, SendInputMoveCommand, SetAntiIdleConfigCommand,
-        SetFileTransferConfigCommand, SetInputHandoffConfigCommand,
+        ClipboardBrokerExchangeCommand, ClipboardBrokerReadyCommand, DiagnosticsDumpCommand,
+        DiagnosticsDumpReply, FeatureSetCommand, FileTransferActionCommand, HotkeySetCommand,
+        HotkeyTriggerCommand, ImportTrustBundleCommand, InputBrokerAttachCommand,
+        InputBrokerDetachCommand, InputBrokerExchangeCommand, InputBrokerReadyCommand,
+        InputCaptureTargetCommand, InputCaptureTargetReply, InputOwnerCommand, InputOwnerReply,
+        LayoutReply, LayoutSetCommand, NearbyJoinStartCommand, NearbyJoinStatusCommand,
+        NearbyPairingDecisionCommand, NearbyRequestCodeCommand, NearbySubmitCodeCommand,
+        OperationReply, PairJoinCommand, PairJoinReply, PairingCodeReply, PairingCodeRequest,
+        RemovePeerCommand, RotateTrustCommand, SafeResetCommand, SendClipboardImageCommand,
+        SendClipboardTextCommand, SendFileCommand, SendInputKeyCommand, SendInputMoveCommand,
+        SetAntiIdleConfigCommand, SetFileTransferConfigCommand, SetInputHandoffConfigCommand,
     },
     diagnostics::{
         DiagnosticExportOptions, ServiceDiagnosticSnapshot, build_online_bundle,
@@ -22,12 +22,13 @@ use app_services::{
     },
     queries::{
         AntiIdleConfigSnapshot, AntiIdleStatusSnapshot, ClipboardBrokerExchangeSnapshot,
-        ClipboardBrokerLocalPayloadDispositionSnapshot, ClipboardRuntimeSnapshot, ConsoleSnapshot,
-        FileTransferConfigSnapshot, FileTransferSnapshot, InputBrokerAttachSnapshot,
-        InputBrokerExchangeSnapshot, InputBrokerInjectFrameSnapshot, InputHandoffConfigSnapshot,
-        InputRuntimeSnapshot, NearbyJoinStatusSnapshot, NearbyPairingCompletionSnapshot,
-        NearbyRequestCodeStartSnapshot, StatusSnapshot, TransportEventSnapshot,
-        TrustBundleSnapshot, UiDiscoveredPeer, UiPairedPeer, UiPendingRequest, UiSnapshot,
+        ClipboardBrokerLocalPayloadDispositionSnapshot, ClipboardBrokerReadySnapshot,
+        ClipboardRuntimeSnapshot, ConsoleSnapshot, FileTransferConfigSnapshot,
+        FileTransferSnapshot, InputBrokerAttachSnapshot, InputBrokerExchangeSnapshot,
+        InputBrokerInjectFrameSnapshot, InputHandoffConfigSnapshot, InputRuntimeSnapshot,
+        NearbyJoinStatusSnapshot, NearbyPairingCompletionSnapshot, NearbyRequestCodeStartSnapshot,
+        StatusSnapshot, TransportEventSnapshot, TrustBundleSnapshot, UiDiscoveredPeer,
+        UiPairedPeer, UiPendingRequest, UiSnapshot,
     },
 };
 use async_trait::async_trait;
@@ -69,12 +70,14 @@ impl ControlPlaneApp for DaemonControlPlaneApp {
         verified_client: Option<app_services::commands::VerifiedControlClient>,
         broker_token: String,
         exchange: app_services::shell_files::ShellFileExchange,
+        policy_generation: Option<u64>,
     ) -> Result<app_services::shell_files::ShellFileExchangeReply> {
         self.state
-            .exchange_shell_file_broker(
+            .exchange_shell_file_broker_at_generation(
                 broker_client_identity(verified_client),
                 &broker_token,
                 exchange,
+                policy_generation,
             )
             .await
     }
@@ -715,28 +718,53 @@ impl ControlPlaneApp for DaemonControlPlaneApp {
         })
     }
 
+    async fn wait_clipboard_broker_ready(
+        &self,
+        command: ClipboardBrokerReadyCommand,
+    ) -> Result<Option<ClipboardBrokerReadySnapshot>> {
+        Ok(self
+            .state
+            .wait_clipboard_broker_ready(
+                broker_client_identity(command.verified_client),
+                &command.broker_token,
+                command.after_generation,
+                command.wait,
+            )
+            .await
+            .map(
+                |(sharing_enabled, policy_generation, generation)| ClipboardBrokerReadySnapshot {
+                    sharing_enabled,
+                    policy_generation,
+                    generation,
+                },
+            ))
+    }
+
     async fn exchange_clipboard_broker(
         &self,
         command: ClipboardBrokerExchangeCommand,
     ) -> Result<ClipboardBrokerExchangeSnapshot> {
         let outcome = self
             .state
-            .exchange_clipboard_broker(
+            .exchange_clipboard_broker_at_generation(
                 broker_client_identity(command.verified_client),
                 &command.broker_token,
-                command.local_payload,
-                command.local_sequence,
-                command
-                    .apply_report
-                    .map(|report| crate::state::ClipboardBrokerApplyReport {
-                        source_peer_id: report.source_peer_id,
-                        hash: report.hash,
-                        applied: report.applied,
-                        message: report.message,
-                        replaced_sequence: report.replaced_sequence,
-                        applied_sequence: report.applied_sequence,
+                crate::state::ClipboardBrokerObservation {
+                    local_payload: command.local_payload,
+                    local_sequence: command.local_sequence,
+                    apply_report: command.apply_report.map(|report| {
+                        crate::state::ClipboardBrokerApplyReport {
+                            source_peer_id: report.source_peer_id,
+                            hash: report.hash,
+                            applied: report.applied,
+                            message: report.message,
+                            replaced_sequence: report.replaced_sequence,
+                            applied_sequence: report.applied_sequence,
+                        }
                     }),
-                command.local_read_status,
+                    local_read_status: command.local_read_status,
+                    policy_generation: command.policy_generation,
+                },
             )
             .await;
 

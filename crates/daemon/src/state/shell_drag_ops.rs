@@ -156,6 +156,12 @@ impl AppState {
         // before FileStart; retain its peer-bound tombstone to prevent restart.
         if phase == ShellDragPhase::Cancel {
             remember_shell_cancellation(&mut files, peer_id, id);
+            if files.receipts.get(id).is_some_and(|receipt| {
+                receipt.peer_id == peer_id && receipt.delivery == ShellFileDelivery::Clipboard
+            }) {
+                files.retire_receipt(id);
+                return;
+            }
         }
         if let Some(source) = files
             .source_drag
@@ -281,7 +287,7 @@ impl AppState {
                             Some(ShellFileSourceIntent {
                                 delivery: ShellFileDelivery::Drag,
                                 transfer_id: Some(id.clone()),
-                                clipboard_sequence: None,
+                                clipboard_observation: None,
                             }),
                         )
                         .await

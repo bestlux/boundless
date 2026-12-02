@@ -308,3 +308,22 @@ async fn missing_service_user_authority_blocks_user_paths_but_keeps_state_querya
     );
     let _ = std::fs::remove_dir_all(root);
 }
+impl AppState {
+    pub(crate) async fn stall_outbound_source_for_test(
+        &self,
+        transfer_id: &str,
+    ) -> std::sync::mpsc::Sender<()> {
+        let source = self.outbound_file_transfers.read().await[transfer_id]
+            .source
+            .clone();
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        tokio::task::spawn_blocking(move || {
+            let _file = source.file.lock().unwrap();
+            let _ = entered.send(());
+            let _ = released.recv_timeout(std::time::Duration::from_secs(30));
+        });
+        ready.await.unwrap();
+        release
+    }
+}

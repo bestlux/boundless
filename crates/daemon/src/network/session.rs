@@ -8,7 +8,7 @@ use peer_transport::{
     reconnect_generation_advanced, remove_outbound_transfer_flow,
 };
 
-use crate::state::{RuntimeWakeSignal, TransportEventRecord};
+use crate::state::{ClipboardSharingPolicy, RuntimeWakeSignal, TransportEventRecord};
 
 use super::codec::{flush_transport_writer, now_millis, write_transport_bytes};
 use super::control::{
@@ -16,9 +16,9 @@ use super::control::{
     handle_hello_ack_message, handle_hello_message,
 };
 use super::inbound::{
-    discard_inbound_clipboard_image_transfer, discard_inbound_transfer,
-    handle_clipboard_image_chunk, handle_clipboard_image_end, handle_clipboard_image_start,
-    handle_file_chunk, handle_file_end, handle_file_start,
+    discard_inbound_clipboard_image_transfer, discard_inbound_transfer, finish_clipboard_image,
+    handle_clipboard_image_chunk, handle_file_chunk, handle_file_end, handle_file_start,
+    start_clipboard_image,
 };
 use super::inbound_payload::{
     handle_clipboard_image_message, handle_clipboard_text_message, handle_input_frame_message,
@@ -29,6 +29,9 @@ use super::outbound::{
     send_clipboard_image_chunk_credit,
 };
 use super::*;
+
+#[cfg(test)]
+mod clipboard_policy_tests;
 
 struct AuthenticatedSession {
     session_id: u64,
@@ -131,6 +134,7 @@ struct SessionRuntime {
     remote_protocol: Option<ProtocolVersion>,
     inbound_transfers: HashMap<String, InboundTransfer>,
     inbound_clipboard_image_transfers: HashMap<String, InboundClipboardImageTransfer>,
+    inbound_clipboard_generation: u64,
     outbound_transfer_flow: OutboundTransferFlows,
     write_frame_buffer: Vec<u8>,
     last_anti_idle_pulse_sent_at: Option<Instant>,
@@ -144,6 +148,7 @@ impl SessionRuntime {
             remote_protocol: None,
             inbound_transfers: HashMap::new(),
             inbound_clipboard_image_transfers: HashMap::new(),
+            inbound_clipboard_generation: 0,
             outbound_transfer_flow: HashMap::new(),
             write_frame_buffer,
             last_anti_idle_pulse_sent_at: None,
@@ -153,6 +158,24 @@ impl SessionRuntime {
 
     fn startup_bulk_ready(&self) -> bool {
         self.startup_bulk_state == StartupBulkState::Ready
+    }
+
+    // A final chunk or End can arrive after sharing has been switched off and
+    // back on. Retain only the counters required to finish the peer's credited
+    // send. Withholding credits would leave its unrelated file sends blocked.
+    async fn inbound_clipboard_policy<'a>(
+        &mut self,
+        state: &'a AppState,
+    ) -> tokio::sync::RwLockReadGuard<'a, ClipboardSharingPolicy> {
+        let policy = state.clipboard_sharing_policy().await;
+        if self.inbound_clipboard_generation != policy.generation {
+            for transfer in self.inbound_clipboard_image_transfers.values_mut() {
+                transfer.data = None;
+                transfer.hash_hex = String::new();
+            }
+            self.inbound_clipboard_generation = policy.generation;
+        }
+        policy
     }
 
     fn retire_inbound_clipboard_images(
@@ -303,6 +326,9 @@ impl SessionRuntime {
             return Ok(SessionBranchOutcome::Exit(exit_reason));
         }
 
+        if !self.inbound_clipboard_image_transfers.is_empty() {
+            drop(self.inbound_clipboard_policy(state).await);
+        }
         if let Some(remote_protocol) = self.remote_protocol {
             self.flush_outgoing_input(state, session, remote_protocol, writer)
                 .await?;
@@ -571,6 +597,10 @@ impl SessionRuntime {
                     .await;
             }
             WireMessage::ClipboardText { machine_id, text } => {
+                let policy = self.inbound_clipboard_policy(state).await;
+                if !policy.enabled {
+                    return Ok(SessionBranchOutcome::Continue);
+                }
                 if machine_id == session.peer_id {
                     self.retire_inbound_clipboard_images(state, &session.peer_id, "clipboard_text");
                     state
@@ -579,6 +609,7 @@ impl SessionRuntime {
                 }
                 handle_clipboard_text_message(
                     state,
+                    &policy,
                     &session.peer_id,
                     session.remote_peer_id(),
                     machine_id,
@@ -587,6 +618,10 @@ impl SessionRuntime {
                 .await;
             }
             WireMessage::ClipboardImage { machine_id, data } => {
+                let policy = self.inbound_clipboard_policy(state).await;
+                if !policy.enabled {
+                    return Ok(SessionBranchOutcome::Continue);
+                }
                 if machine_id == session.peer_id {
                     state
                         .supersede_shell_clipboard_receipts(&session.peer_id)
@@ -599,6 +634,7 @@ impl SessionRuntime {
                 }
                 handle_clipboard_image_message(
                     state,
+                    &policy,
                     &session.peer_id,
                     session.remote_peer_id(),
                     machine_id,
@@ -613,14 +649,16 @@ impl SessionRuntime {
                 hash_hex,
                 ..
             } => {
-                if machine_id == session.peer_id {
+                let policy = self.inbound_clipboard_policy(state).await;
+                if policy.enabled && machine_id == session.peer_id {
                     state
                         .supersede_shell_clipboard_receipts(&session.peer_id)
                         .await;
                 }
                 let credit_transfer_id = transfer_id.clone();
-                let accepted = handle_clipboard_image_start(
+                let accepted = start_clipboard_image(
                     state,
+                    &policy,
                     &session.peer_id,
                     session.remote_peer_id(),
                     machine_id,
@@ -643,6 +681,7 @@ impl SessionRuntime {
                 }
             }
             WireMessage::ClipboardImageChunk { transfer_id, data } => {
+                let _policy = self.inbound_clipboard_policy(state).await;
                 let credit_transfer_id = transfer_id.clone();
                 let previous_bytes_received = self
                     .inbound_clipboard_image_transfers
@@ -675,8 +714,10 @@ impl SessionRuntime {
                 }
             }
             WireMessage::ClipboardImageEnd { transfer_id, .. } => {
-                handle_clipboard_image_end(
+                let policy = self.inbound_clipboard_policy(state).await;
+                finish_clipboard_image(
                     state,
+                    &policy,
                     transfer_id,
                     &mut self.inbound_clipboard_image_transfers,
                 )
@@ -711,17 +752,28 @@ impl SessionRuntime {
                 drag,
             } => {
                 if machine_id == session.peer_id {
-                    if !drag {
+                    let policy = if drag {
+                        None
+                    } else {
+                        Some(self.inbound_clipboard_policy(state).await)
+                    };
+                    if policy.as_ref().is_some_and(|p| p.enabled) {
                         self.retire_inbound_clipboard_images(state, &session.peer_id, "shell_file");
                         state
                             .supersede_remote_clipboard_with_shell(&session.peer_id)
                             .await;
                     }
-                    if state
-                        .admit_shell_file_receipt(&session.peer_id, &transfer_id, drag)
+                    let admitted = state
+                        .admit_shell_file_receipt_with_policy(
+                            &session.peer_id,
+                            &transfer_id,
+                            drag,
+                            policy.as_deref(),
+                        )
                         .await
-                        .is_ok()
-                    {
+                        .is_ok();
+                    drop(policy);
+                    if admitted {
                         handle_file_start(
                             state,
                             &session.peer_id,
