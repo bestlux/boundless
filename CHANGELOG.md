@@ -1,7 +1,8 @@
 # Changelog
 
-## [5.2.5](https://github.com/bestlux/boundless/compare/v5.2.4...v5.2.5) (2026-12-14)
+## [5.2.5](https://github.com/bestlux/boundless/compare/v5.1.0...v5.2.5) (2026-12-14)
 
+This preview includes the 5.2.4 receiver wake change. Compared with that private build, it releases silent connections after three missed heartbeat intervals and wakes clipboard sharing on changes. Turning sharing off stops new reads and discards pending sends.
 
 ### Features
 
