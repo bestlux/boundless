@@ -18,23 +18,23 @@ use tonic::{Request, Response, Status};
 use ipc_api::boundless::v1::{
     AntiIdleConfigReply, AntiIdleSetRequest, AntiIdleStatusReply, ClipboardBrokerExchangeReply,
     ClipboardBrokerExchangeRequest, ClipboardBrokerLocalPayloadDisposition, ClipboardBrokerPayload,
-    ClipboardRuntimeStatusReply, ConsoleSnapshotReply, DiagnosticsDumpReply,
-    DiagnosticsDumpRequest, DiscoveredPeerInfo, Empty, FeatureListReply, FeatureSetRequest,
-    FileTransferActionRequest, FileTransferConfigReply, FileTransferInfo, FileTransferSetRequest,
-    HotkeySetRequest, HotkeyTriggerRequest, ImportTrustBundleRequest, InputBrokerAttachReply,
-    InputBrokerAttachRequest, InputBrokerDetachRequest, InputBrokerExchangeReply,
-    InputBrokerExchangeRequest, InputBrokerInjectFrame, InputBrokerReadyReply,
-    InputBrokerReadyRequest, InputCaptureTargetReply, InputCaptureTargetRequest,
-    InputHandoffConfigReply, InputHandoffSetRequest, InputOwnerReply, InputOwnerRequest,
-    InputRuntimeStatusReply, LayoutReply, LayoutSetRequest, NearbyJoinStartRequest,
-    NearbyJoinStatusReply, NearbyJoinStatusRequest, NearbyPairingCompletionReply,
-    NearbyPairingDecisionRequest, NearbyPairingRequestInfo, NearbyRequestCodeStartReply,
-    NearbyRequestCodeStartRequest, NearbySubmitCodeRequest, OperationReply, PairCreateCodeReply,
-    PairCreateCodeRequest, PairJoinReply, PairJoinRequest, PeerInfo, PeerListReply,
-    RemovePeerRequest, RotateTrustRequest, SafeResetRequest, SendClipboardImageRequest,
-    SendClipboardTextRequest, SendFileRequest, SendInputKeyRequest, SendInputMoveRequest,
-    StatusReply, StatusRequest, TransportEvent, TransportEventsReply, TrustBundleReply,
-    UiSnapshotReply, clipboard_broker_payload,
+    ClipboardBrokerReadyReply, ClipboardBrokerReadyRequest, ClipboardRuntimeStatusReply,
+    ConsoleSnapshotReply, DiagnosticsDumpReply, DiagnosticsDumpRequest, DiscoveredPeerInfo, Empty,
+    FeatureListReply, FeatureSetRequest, FileTransferActionRequest, FileTransferConfigReply,
+    FileTransferInfo, FileTransferSetRequest, HotkeySetRequest, HotkeyTriggerRequest,
+    ImportTrustBundleRequest, InputBrokerAttachReply, InputBrokerAttachRequest,
+    InputBrokerDetachRequest, InputBrokerExchangeReply, InputBrokerExchangeRequest,
+    InputBrokerInjectFrame, InputBrokerReadyReply, InputBrokerReadyRequest,
+    InputCaptureTargetReply, InputCaptureTargetRequest, InputHandoffConfigReply,
+    InputHandoffSetRequest, InputOwnerReply, InputOwnerRequest, InputRuntimeStatusReply,
+    LayoutReply, LayoutSetRequest, NearbyJoinStartRequest, NearbyJoinStatusReply,
+    NearbyJoinStatusRequest, NearbyPairingCompletionReply, NearbyPairingDecisionRequest,
+    NearbyPairingRequestInfo, NearbyRequestCodeStartReply, NearbyRequestCodeStartRequest,
+    NearbySubmitCodeRequest, OperationReply, PairCreateCodeReply, PairCreateCodeRequest,
+    PairJoinReply, PairJoinRequest, PeerInfo, PeerListReply, RemovePeerRequest, RotateTrustRequest,
+    SafeResetRequest, SendClipboardImageRequest, SendClipboardTextRequest, SendFileRequest,
+    SendInputKeyRequest, SendInputMoveRequest, StatusReply, StatusRequest, TransportEvent,
+    TransportEventsReply, TrustBundleReply, UiSnapshotReply, clipboard_broker_payload,
     control_plane_service_server::{ControlPlaneService, ControlPlaneServiceServer},
 };
 
@@ -78,7 +78,12 @@ impl ControlPlaneService for ControlPlaneApi {
             .map_err(|_| Status::invalid_argument("invalid shell file request"))?;
         let reply = self
             .app
-            .exchange_shell_file_broker(verified_client, request.broker_token, exchange)
+            .exchange_shell_file_broker(
+                verified_client,
+                request.broker_token,
+                exchange,
+                request.policy_generation,
+            )
             .await
             .map_err(|_| Status::failed_precondition("shell file broker unavailable"))?;
         Ok(Response::new(
@@ -971,6 +976,33 @@ impl ControlPlaneService for ControlPlaneApi {
         }))
     }
 
+    async fn wait_clipboard_broker_ready(
+        &self,
+        request: Request<ClipboardBrokerReadyRequest>,
+    ) -> Result<Response<ClipboardBrokerReadyReply>, Status> {
+        let verified_client = verified_control_client(&request);
+        let request = request.into_inner();
+        let ready = self
+            .app
+            .wait_clipboard_broker_ready(app_commands::ClipboardBrokerReadyCommand {
+                verified_client,
+                broker_token: request.broker_token,
+                after_generation: request.after_generation,
+                wait: request.wait,
+            })
+            .await
+            .map_err(|_| Status::internal("clipboard broker wait failed"))?;
+        Ok(Response::new(match ready {
+            Some(snapshot) => ClipboardBrokerReadyReply {
+                accepted: true,
+                sharing_enabled: snapshot.sharing_enabled,
+                policy_generation: snapshot.policy_generation,
+                generation: snapshot.generation,
+            },
+            None => ClipboardBrokerReadyReply::default(),
+        }))
+    }
+
     async fn exchange_clipboard_broker(
         &self,
         request: Request<ClipboardBrokerExchangeRequest>,
@@ -982,6 +1014,7 @@ impl ControlPlaneService for ControlPlaneApi {
             .exchange_clipboard_broker(app_commands::ClipboardBrokerExchangeCommand {
                 verified_client,
                 broker_token: request.broker_token,
+                policy_generation: request.policy_generation,
                 local_payload: clipboard_payload_from_proto(request.local_payload),
                 local_sequence: request
                     .local_sequence_valid

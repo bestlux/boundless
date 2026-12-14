@@ -132,6 +132,13 @@ pub struct InputBrokerExchangeSnapshot {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClipboardBrokerReadySnapshot {
+    pub sharing_enabled: bool,
+    pub policy_generation: u64,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClipboardBrokerExchangeSnapshot {
     pub accepted: bool,
     pub message: String,

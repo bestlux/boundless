@@ -28,7 +28,9 @@ fn classify_pairing_rejection(message: &str) -> &'static str {
 
 impl AppState {
     pub async fn safe_reset(&self, network_only: bool, all: bool) -> Result<()> {
-        let input_enabled = self
+        let _capture_transition = self.input_capture_transition.lock().await;
+        let mut policy = self.clipboard.policy.write().await;
+        let (input_enabled, clipboard_enabled) = self
             .mutate_config_and_save(|config| {
                 if all {
                     let machine_id = config.machine_id.clone();
@@ -41,7 +43,14 @@ impl AppState {
                 }
 
                 Ok((
-                    config.features.get("share_input").copied().unwrap_or(true),
+                    (
+                        config.features.get("share_input").copied().unwrap_or(true),
+                        config
+                            .features
+                            .get("share_clipboard")
+                            .copied()
+                            .unwrap_or(true),
+                    ),
                     true,
                 ))
             })
@@ -49,13 +58,16 @@ impl AppState {
 
         // Order reset with capture and broker exchanges. A pre-reset exchange
         // cannot stage an old delivery after its epoch has been replaced.
-        let _capture_transition = self.input_capture_transition.lock().await;
         self.transport.clear().await;
         self.outbound_file_transfers.write().await.clear();
         self.file_transfer_records.write().await.clear();
         self.clipboard.clear().await;
+        policy.enabled = clipboard_enabled;
+        policy.generation += 1;
         self.input.reset(input_enabled).await;
         self.input_broker.detach_any();
+        drop(policy);
+        self.notify_clipboard_broker_ready();
         if self.input_broker.service_session_input() {
             self.set_input_lock_runtime(false, false).await;
         }
@@ -331,33 +343,6 @@ impl AppState {
             .filter(|peer| peer.connected)
             .map(|peer| peer.peer_id.clone())
             .collect()
-    }
-
-    pub(crate) async fn validated_clipboard_payload_hash(
-        &self,
-        payload: &ClipboardPayload,
-    ) -> Result<Option<String>> {
-        if let ClipboardPayload::Image(image_bmp) = payload {
-            validate_image_payload(image_bmp).context("invalid clipboard image payload")?;
-        }
-
-        let policy = ClipboardPolicy {
-            enabled: self
-                .config
-                .read()
-                .await
-                .features
-                .get("share_clipboard")
-                .copied()
-                .unwrap_or(true),
-            ..ClipboardPolicy::default()
-        };
-
-        match validate_payload(policy, payload) {
-            Ok(()) => Ok(Some(payload_hash_hex(payload))),
-            Err(ClipboardPolicyError::Disabled) => Ok(None),
-            Err(error) => Err(anyhow::anyhow!(error)),
-        }
     }
 }
 

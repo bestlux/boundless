@@ -4,7 +4,9 @@ This guide covers peer compatibility, older Boundless installations, and moving 
 
 ## Peer protocol upgrade
 
-The desktop workflow work targets protocol **4.6.0** for compressed clipboard images and shell file transfer intent/control. Protocol 4.5.0 and older peers are incompatible under Boundless' exact-version transport policy. Update both PCs to the same build before testing. The tray and daemon also require the same local input-broker revision, now **9**. Configuration schema **7** preserves durable pairing and preferences; known local protocols 4.1.0 through 4.5.0 migrate automatically. Live connection state is rediscovered after startup; a remembered pairing is not evidence that its peer is currently connected.
+The peer protocol is **4.6.0** for compressed clipboard images and shell file transfer intent/control. Both PCs must use the same peer protocol. Configuration schema **7** preserves durable pairing and preferences and automatically migrates known local protocols 4.1.0 through 4.5.0. Boundless rediscovers live connections after startup.
+
+On each PC, update the tray and daemon together. The clipboard policy check requires local broker revision **10**. A 5.2.4 tray uses revision 9 and cannot attach to a revision-10 service. The peer protocol remains **4.6.0**, so the two PCs can be upgraded separately.
 
 Schema 2–6 configs using the old default transport port **15100** migrate to **16100**, with nearby pairing on **16200**. Saved manual peer endpoints using the old default also migrate. Other ports stay unchanged; an explicit 15100 in schema 7 stays unchanged. Older schemas cannot distinguish a deliberately chosen 15100 from the old default, so both migrate once. Before rewriting a supported old config, Boundless creates `config.json.pre-v7.bak` beside it from its exact original bytes; an existing backup is not overwritten. Invalid configs or a failed backup stop migration before the active file is rewritten.
 

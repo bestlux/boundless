@@ -1,6 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 
-use crate::state::TransportEventRecord;
+use crate::state::{ClipboardSharingPolicy, TransportEventRecord};
 use chrono::Utc;
 use core_clipboard::image_hash_hex;
 use peer_transport::{
@@ -43,9 +43,70 @@ struct ClipboardCursorCompletion {
 }
 
 struct OutboundPayloadWriter<'a, W> {
+    clipboard: BatchClipboardPolicy<'a>,
     outbound_transfer_flow: &'a mut OutboundTransferFlows,
     writer: &'a mut W,
     frame_buffer: &'a mut Vec<u8>,
+}
+
+impl<W> OutboundPayloadWriter<'_, W> {
+    async fn revoked(&mut self, payload: &OutboundPayload) -> bool {
+        if self.clipboard.applies_to(payload) && !self.clipboard.authorize().await {
+            if let Some(id) = payload.file_transfer_id() {
+                remove_outbound_transfer_flow(self.outbound_transfer_flow, id);
+            }
+            return true;
+        }
+        false
+    }
+}
+
+// The queue drops clipboard items when sharing is disabled. A session can
+// already own a batch, so keep its original generation through write, flush
+// and every retry. Copied files use ordinary file cursors on this path.
+struct BatchClipboardPolicy<'a> {
+    state: &'a AppState,
+    generation: u64,
+    copied_files: HashSet<String>,
+    authorized: Option<tokio::sync::RwLockReadGuard<'a, ClipboardSharingPolicy>>,
+}
+
+impl<'a> BatchClipboardPolicy<'a> {
+    fn new(state: &'a AppState, generation: u64) -> Self {
+        Self {
+            state,
+            generation,
+            copied_files: HashSet::new(),
+            authorized: None,
+        }
+    }
+
+    fn applies_to(&self, payload: &OutboundPayload) -> bool {
+        payload.is_clipboard()
+            || payload
+                .file_transfer_id()
+                .is_some_and(|id| self.copied_files.contains(id))
+    }
+
+    async fn authorize(&mut self) -> bool {
+        if self.authorized.is_none() {
+            let policy = self.state.clipboard_sharing_policy().await;
+            if !policy.enabled || policy.generation != self.generation {
+                return false;
+            }
+            // An already-started frame must finish (or fail on the bounded
+            // writer) before SetFeature acknowledges revocation.
+            self.authorized = Some(policy);
+        }
+        true
+    }
+
+    async fn requeue(&mut self, peer_id: &str, mut payloads: Vec<OutboundPayload>) {
+        if payloads.iter().any(|payload| self.applies_to(payload)) && !self.authorize().await {
+            payloads.retain(|payload| !self.applies_to(payload));
+        }
+        self.state.requeue_outgoing_front(peer_id, payloads).await;
+    }
 }
 
 #[cfg(test)]
@@ -101,6 +162,7 @@ where
     };
     let pending = state.drain_outgoing_input(peer_id, usize::MAX).await;
     let mut writer_ctx = OutboundPayloadWriter {
+        clipboard: BatchClipboardPolicy::new(state, 0),
         outbound_transfer_flow,
         writer,
         frame_buffer,
@@ -139,10 +201,21 @@ where
     let Some(peer_id) = remote_peer_id else {
         return Ok(());
     };
+    let policy = state.clipboard_sharing_policy().await;
+    let mut clipboard = BatchClipboardPolicy::new(state, policy.generation);
     let pending = state.drain_outgoing_bulk(peer_id, max_payloads).await;
     let pending =
         coalesce_pending_clipboard_payloads(state, peer_id, pending, outbound_transfer_flow).await;
+    for id in pending.iter().filter_map(OutboundPayload::file_transfer_id) {
+        if state.outbound_shell_file_delivery(peer_id, id).await
+            == Some(app_services::shell_files::ShellFileDelivery::Clipboard)
+        {
+            clipboard.copied_files.insert(id.to_owned());
+        }
+    }
+    drop(policy);
     let mut writer_ctx = OutboundPayloadWriter {
+        clipboard,
         outbound_transfer_flow,
         writer,
         frame_buffer,
@@ -169,15 +242,6 @@ where
     result
 }
 
-fn outbound_payload_is_clipboard(payload: &OutboundPayload) -> bool {
-    matches!(
-        payload,
-        OutboundPayload::ClipboardText { .. }
-            | OutboundPayload::ClipboardImage { .. }
-            | OutboundPayload::ClipboardImageCursor { .. }
-    )
-}
-
 async fn coalesce_pending_clipboard_payloads(
     state: &AppState,
     peer_id: &str,
@@ -201,14 +265,14 @@ async fn coalesce_pending_clipboard_payloads(
     let latest_clipboard_index = if state.has_queued_outgoing_clipboard_payload(peer_id).await {
         None
     } else {
-        pending.iter().rposition(outbound_payload_is_clipboard)
+        pending.iter().rposition(OutboundPayload::is_clipboard)
     };
 
     pending
         .into_iter()
         .enumerate()
         .filter_map(|(index, payload)| {
-            let keep = !outbound_payload_is_clipboard(&payload)
+            let keep = !payload.is_clipboard()
                 || latest_clipboard_index.is_some_and(|latest| latest == index);
             if keep {
                 return Some(payload);
@@ -250,74 +314,24 @@ where
     }
 
     let mut pending = VecDeque::from(pending_payloads);
-    let mut sent_for_flush = Vec::<OutboundPayload>::new();
-    let mut requeue_after_flush = Vec::<OutboundPayload>::new();
-    let mut cursor_post_flush = Vec::<CursorPostFlushAction>::new();
-    let mut clipboard_completions = Vec::<ClipboardCursorCompletion>::new();
-    let mut sent_any = false;
     let batch_started = std::time::Instant::now();
-    while let Some(payload) = pending.pop_front() {
-        if batch_started.elapsed() >= peer_transport::TRANSPORT_EGRESS_BATCH_TIMEOUT {
-            if !sent_for_flush.is_empty() {
-                restore_outbound_chunk_credits_for_payloads(
-                    writer_ctx.outbound_transfer_flow,
-                    &sent_for_flush,
-                );
-            }
-            let mut retry = Vec::with_capacity(sent_for_flush.len() + pending.len() + 1);
-            retry.extend(sent_for_flush);
-            retry.push(payload);
-            retry.extend(pending);
-            state.requeue_outgoing_front(peer_id, retry).await;
-            bail!(
-                "outbound payload batch exceeded {} ms ownership window",
-                peer_transport::TRANSPORT_EGRESS_BATCH_TIMEOUT.as_millis()
-            );
-        }
-        match send_outbound_payload(
-            state,
-            local_machine_id,
-            peer_id,
-            remote_protocol,
-            &payload,
-            writer_ctx,
-        )
-        .await
-        {
-            Ok(SendPayloadOutcome::Sent) => {
-                sent_any = true;
-                sent_for_flush.push(payload);
-            }
-            Ok(SendPayloadOutcome::SentCursor {
-                post_flush,
-                requeue,
-            }) => {
-                sent_any = true;
-                sent_for_flush.push(payload);
-                cursor_post_flush.push(post_flush);
-                if let Some(requeue_payload) = requeue {
-                    requeue_after_flush.push(requeue_payload);
+    while !pending.is_empty() {
+        let mut sent_for_flush = Vec::<OutboundPayload>::new();
+        let mut requeue_after_flush = Vec::<OutboundPayload>::new();
+        let mut cursor_post_flush = Vec::<CursorPostFlushAction>::new();
+        let mut clipboard_completions = Vec::<ClipboardCursorCompletion>::new();
+        while let Some(payload) = pending.pop_front() {
+            if payload.file_transfer_id().is_some() && writer_ctx.clipboard.authorized.is_some() {
+                // Finish and retire already-written clipboard frames before the
+                // next file can block on storage or its user I/O worker. A later
+                // write failure may retry only the uncommitted suffix.
+                if !sent_for_flush.is_empty() {
+                    pending.push_front(payload);
+                    break;
                 }
+                writer_ctx.clipboard.authorized = None;
             }
-            Ok(SendPayloadOutcome::SentClipboardCursor { requeue, completed }) => {
-                sent_any = true;
-                sent_for_flush.push(payload);
-                if let Some(requeue_payload) = requeue {
-                    requeue_after_flush.push(requeue_payload);
-                }
-                if let Some(completed) = completed {
-                    clipboard_completions.push(completed);
-                }
-            }
-            Ok(SendPayloadOutcome::Dropped) => {}
-            Ok(SendPayloadOutcome::DeferredForBackpressure) => {
-                let mut unsent = Vec::with_capacity(pending.len() + 1);
-                unsent.push(payload);
-                unsent.extend(pending);
-                state.requeue_outgoing_front(peer_id, unsent).await;
-                break;
-            }
-            Err(error) => {
+            if batch_started.elapsed() >= peer_transport::TRANSPORT_EGRESS_BATCH_TIMEOUT {
                 if !sent_for_flush.is_empty() {
                     restore_outbound_chunk_credits_for_payloads(
                         writer_ctx.outbound_transfer_flow,
@@ -328,45 +342,104 @@ where
                 retry.extend(sent_for_flush);
                 retry.push(payload);
                 retry.extend(pending);
-                state.requeue_outgoing_front(peer_id, retry).await;
-                return Err(error);
+                writer_ctx.clipboard.requeue(peer_id, retry).await;
+                bail!(
+                    "outbound payload batch exceeded {} ms ownership window",
+                    peer_transport::TRANSPORT_EGRESS_BATCH_TIMEOUT.as_millis()
+                );
+            }
+            match send_outbound_payload(
+                state,
+                local_machine_id,
+                peer_id,
+                remote_protocol,
+                &payload,
+                writer_ctx,
+            )
+            .await
+            {
+                Ok(SendPayloadOutcome::Sent) => {
+                    sent_for_flush.push(payload);
+                }
+                Ok(SendPayloadOutcome::SentCursor {
+                    post_flush,
+                    requeue,
+                }) => {
+                    sent_for_flush.push(payload);
+                    cursor_post_flush.push(post_flush);
+                    if let Some(requeue_payload) = requeue {
+                        requeue_after_flush.push(requeue_payload);
+                    }
+                }
+                Ok(SendPayloadOutcome::SentClipboardCursor { requeue, completed }) => {
+                    sent_for_flush.push(payload);
+                    if let Some(requeue_payload) = requeue {
+                        requeue_after_flush.push(requeue_payload);
+                    }
+                    if let Some(completed) = completed {
+                        clipboard_completions.push(completed);
+                    }
+                }
+                Ok(SendPayloadOutcome::Dropped) => {}
+                Ok(SendPayloadOutcome::DeferredForBackpressure) => {
+                    let mut unsent = Vec::with_capacity(pending.len() + 1);
+                    unsent.push(payload);
+                    unsent.extend(pending.drain(..));
+                    writer_ctx.clipboard.requeue(peer_id, unsent).await;
+                    break;
+                }
+                Err(error) => {
+                    if !sent_for_flush.is_empty() {
+                        restore_outbound_chunk_credits_for_payloads(
+                            writer_ctx.outbound_transfer_flow,
+                            &sent_for_flush,
+                        );
+                    }
+                    let mut retry = Vec::with_capacity(sent_for_flush.len() + pending.len() + 1);
+                    retry.extend(sent_for_flush);
+                    retry.push(payload);
+                    retry.extend(pending);
+                    writer_ctx.clipboard.requeue(peer_id, retry).await;
+                    return Err(error);
+                }
             }
         }
-    }
 
-    if sent_any {
-        if let Err(error) =
-            flush_transport_writer(writer_ctx.writer, "flush outbound payload batch").await
-        {
-            if !sent_for_flush.is_empty() {
+        if !sent_for_flush.is_empty() {
+            if let Err(error) =
+                flush_transport_writer(writer_ctx.writer, "flush outbound payload batch").await
+            {
                 restore_outbound_chunk_credits_for_payloads(
                     writer_ctx.outbound_transfer_flow,
                     &sent_for_flush,
                 );
-                state.requeue_outgoing_front(peer_id, sent_for_flush).await;
+                sent_for_flush.extend(pending);
+                writer_ctx.clipboard.requeue(peer_id, sent_for_flush).await;
+                return Err(error);
             }
-            return Err(error);
-        }
 
-        for action in cursor_post_flush {
-            apply_cursor_post_flush_action(state, peer_id, writer_ctx, action).await;
-        }
+            for action in cursor_post_flush {
+                apply_cursor_post_flush_action(state, peer_id, writer_ctx, action).await;
+            }
 
-        for completion in clipboard_completions {
-            remove_outbound_transfer_flow(
-                writer_ctx.outbound_transfer_flow,
-                &completion.transfer_id,
-            );
-            state
-                .record_outgoing_clipboard_image(peer_id, completion.size_bytes)
-                .await;
-        }
+            for completion in clipboard_completions {
+                remove_outbound_transfer_flow(
+                    writer_ctx.outbound_transfer_flow,
+                    &completion.transfer_id,
+                );
+                state
+                    .record_outgoing_clipboard_image(peer_id, completion.size_bytes)
+                    .await;
+            }
 
-        if !requeue_after_flush.is_empty() {
-            state
-                .requeue_outgoing_front(peer_id, requeue_after_flush)
-                .await;
+            if !requeue_after_flush.is_empty() {
+                writer_ctx
+                    .clipboard
+                    .requeue(peer_id, requeue_after_flush)
+                    .await;
+            }
         }
+        writer_ctx.clipboard.authorized = None;
     }
 
     Ok(())
@@ -454,13 +527,10 @@ where
         );
     }
 
-    let file_transfer_id = match payload {
-        OutboundPayload::FileStart { transfer_id, .. }
-        | OutboundPayload::FileChunk { transfer_id, .. }
-        | OutboundPayload::FileTransferCursor { transfer_id }
-        | OutboundPayload::FileEnd { transfer_id, .. } => Some(transfer_id),
-        _ => None,
-    };
+    let file_transfer_id = payload.file_transfer_id();
+    if file_transfer_id.is_none() && writer_ctx.revoked(payload).await {
+        return Ok(SendPayloadOutcome::Dropped);
+    }
     if let Some(id) = file_transfer_id
         && state.ensure_file_transfer_enabled().await.is_err()
     {
@@ -685,6 +755,9 @@ where
                 *total_bytes,
                 state.file_transfer_max_bytes().await,
             )?;
+            if writer_ctx.revoked(payload).await {
+                return Ok(SendPayloadOutcome::Dropped);
+            }
             let message = match state
                 .outbound_shell_file_delivery(peer_id, transfer_id)
                 .await
@@ -780,6 +853,9 @@ where
                 )
             })?;
 
+            if writer_ctx.revoked(payload).await {
+                return Ok(SendPayloadOutcome::Dropped);
+            }
             send_message(
                 writer_ctx.writer,
                 &WireMessage::FileChunk {
@@ -864,6 +940,9 @@ where
             };
 
             let chunk_len = chunk.data.len();
+            if writer_ctx.revoked(payload).await {
+                return Ok(SendPayloadOutcome::Dropped);
+            }
             if !chunk.data.is_empty() {
                 send_message(
                     writer_ctx.writer,
@@ -910,6 +989,9 @@ where
             file_name,
             total_bytes,
         } => {
+            if writer_ctx.revoked(payload).await {
+                return Ok(SendPayloadOutcome::Dropped);
+            }
             send_message(
                 writer_ctx.writer,
                 &WireMessage::FileEnd {

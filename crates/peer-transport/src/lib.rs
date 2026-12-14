@@ -151,6 +151,27 @@ pub struct OutgoingPeerQueues {
     pub bulk: VecDeque<OutboundPayload>,
 }
 
+impl OutboundPayload {
+    pub fn is_clipboard(&self) -> bool {
+        matches!(
+            self,
+            Self::ClipboardText { .. }
+                | Self::ClipboardImage { .. }
+                | Self::ClipboardImageCursor { .. }
+        )
+    }
+
+    pub fn file_transfer_id(&self) -> Option<&str> {
+        match self {
+            Self::FileStart { transfer_id, .. }
+            | Self::FileChunk { transfer_id, .. }
+            | Self::FileTransferCursor { transfer_id }
+            | Self::FileEnd { transfer_id, .. } => Some(transfer_id),
+            _ => None,
+        }
+    }
+}
+
 impl OutgoingPeerQueues {
     pub fn push(&mut self, payload: OutboundPayload) {
         if matches!(payload, OutboundPayload::InputFrame { .. }) {
@@ -317,7 +338,8 @@ pub struct InboundClipboardImageTransfer {
     pub total_bytes: u64,
     pub bytes_received: u64,
     pub hash_hex: String,
-    pub data: Vec<u8>,
+    /// None drains credited v1 frames without retaining clipboard content.
+    pub data: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

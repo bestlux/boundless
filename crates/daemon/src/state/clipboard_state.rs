@@ -36,14 +36,38 @@ pub(super) struct ClipboardSyncState {
     pub(super) obsolete_inflight_replay_hashes_by_peer: HashMap<String, HashSet<String>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClipboardSharingPolicy {
+    pub(crate) enabled: bool,
+    pub(crate) generation: u64,
+}
+
+impl ClipboardSharingPolicy {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            generation: 1,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct ClipboardState {
+    pub(super) policy: RwLock<ClipboardSharingPolicy>,
     pub(super) sync: RwLock<ClipboardSyncState>,
     // Serialize image/text and shell-file observations from the same desktop.
     pub(super) observation: tokio::sync::Mutex<()>,
 }
 
 impl ClipboardState {
+    pub(super) fn new(enabled: bool) -> Self {
+        Self {
+            policy: RwLock::new(ClipboardSharingPolicy::new(enabled)),
+            sync: RwLock::default(),
+            observation: tokio::sync::Mutex::default(),
+        }
+    }
+
     pub(super) async fn clear(&self) {
         *self.sync.write().await = ClipboardSyncState::default();
     }

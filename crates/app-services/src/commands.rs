@@ -184,6 +184,14 @@ pub struct InputBrokerReadyCommand {
     pub after_generation: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct ClipboardBrokerReadyCommand {
+    pub verified_client: Option<VerifiedControlClient>,
+    pub broker_token: String,
+    pub after_generation: u64,
+    pub wait: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionDisplayExchangeCommand {
     pub verified_client: Option<VerifiedControlClient>,
@@ -235,6 +243,7 @@ pub struct ClipboardBrokerApplyReportCommand {
 pub struct ClipboardBrokerExchangeCommand {
     pub verified_client: Option<VerifiedControlClient>,
     pub broker_token: String,
+    pub policy_generation: Option<u64>,
     pub local_payload: Option<ClipboardPayload>,
     pub local_sequence: Option<u64>,
     #[serde(default)]

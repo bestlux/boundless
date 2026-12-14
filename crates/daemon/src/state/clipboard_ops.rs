@@ -15,6 +15,14 @@ fn clipboard_payload_bytes(payload: &ClipboardPayload) -> usize {
     }
 }
 
+fn validated_clipboard_payload_hash(payload: &ClipboardPayload) -> Result<String> {
+    if let ClipboardPayload::Image(image_bmp) = payload {
+        validate_image_payload(image_bmp).context("invalid clipboard image payload")?;
+    }
+    validate_payload(ClipboardPolicy::default(), payload)?;
+    Ok(payload_hash_hex(payload))
+}
+
 fn pending_clipboard_bytes(queue: &VecDeque<PendingRemoteClipboardPayload>) -> usize {
     queue
         .iter()
@@ -54,7 +62,7 @@ pub(crate) struct ReservedIncomingFile {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LocalClipboardObservationOutcome {
+pub(crate) enum LocalClipboardObservationOutcome {
     Accepted { delivered: bool },
     SuppressedEcho,
     Duplicate,
@@ -117,23 +125,14 @@ fn clipboard_payload_hash_from_outbound_payload(payload: &OutboundPayload) -> Op
     }
 }
 
-fn outbound_payload_is_clipboard(payload: &OutboundPayload) -> bool {
-    matches!(
-        payload,
-        OutboundPayload::ClipboardText { .. }
-            | OutboundPayload::ClipboardImage { .. }
-            | OutboundPayload::ClipboardImageCursor { .. }
-    )
-}
-
 fn retain_latest_outbound_clipboard_payload(queue: &mut VecDeque<OutboundPayload>) {
-    let Some(latest_clipboard_index) = queue.iter().rposition(outbound_payload_is_clipboard) else {
+    let Some(latest_clipboard_index) = queue.iter().rposition(OutboundPayload::is_clipboard) else {
         return;
     };
 
     let mut index = 0usize;
     queue.retain(|payload| {
-        let keep = !outbound_payload_is_clipboard(payload) || index == latest_clipboard_index;
+        let keep = !payload.is_clipboard() || index == latest_clipboard_index;
         index = index.saturating_add(1);
         keep
     });
@@ -251,6 +250,12 @@ fn remove_oldest_coalescible_outgoing_input(queue: &mut VecDeque<OutboundPayload
 }
 
 impl AppState {
+    pub(crate) async fn clipboard_sharing_policy(
+        &self,
+    ) -> tokio::sync::RwLockReadGuard<'_, ClipboardSharingPolicy> {
+        self.clipboard.policy.read().await
+    }
+
     pub(super) async fn observe_local_shell_clipboard(&self, sequence: u64) {
         let _observation = self.clipboard.observation.lock().await;
         if !self.shell_source_sequence_is_current(sequence).await {
@@ -336,17 +341,10 @@ impl AppState {
         }
     }
 
-    async fn prune_stale_outgoing_clipboard_payloads(&self) {
+    pub(super) async fn prune_stale_outgoing_clipboard_payloads(&self) {
         let mut queue_map = self.transport.outgoing_bulk_payloads.write().await;
         queue_map.retain(|_, queue| {
-            queue.retain(|payload| {
-                !matches!(
-                    payload,
-                    OutboundPayload::ClipboardText { .. }
-                        | OutboundPayload::ClipboardImage { .. }
-                        | OutboundPayload::ClipboardImageCursor { .. }
-                )
-            });
+            queue.retain(|payload| !payload.is_clipboard());
             !queue.is_empty()
         });
     }
@@ -601,6 +599,8 @@ impl AppState {
     }
 
     pub async fn queue_clipboard_text(&self, peer_id: &str, text: String) -> Result<()> {
+        let policy = self.clipboard_sharing_policy().await;
+        anyhow::ensure!(policy.enabled, "clipboard sharing is disabled");
         if self.get_peer(peer_id).await.is_none() {
             anyhow::bail!("unknown peer {peer_id}");
         }
@@ -611,6 +611,8 @@ impl AppState {
     }
 
     pub async fn queue_clipboard_image(&self, peer_id: &str, image_bmp: Vec<u8>) -> Result<()> {
+        let policy = self.clipboard_sharing_policy().await;
+        anyhow::ensure!(policy.enabled, "clipboard sharing is disabled");
         if self.get_peer(peer_id).await.is_none() {
             anyhow::bail!("unknown peer {peer_id}");
         }
@@ -660,11 +662,21 @@ impl AppState {
         &self,
         payload: ClipboardPayload,
     ) -> Result<LocalClipboardObservationOutcome> {
+        let policy = self.clipboard_sharing_policy().await;
+        self.queue_local_clipboard_payload_with_policy(payload, &policy)
+            .await
+    }
+
+    pub(crate) async fn queue_local_clipboard_payload_with_policy(
+        &self,
+        payload: ClipboardPayload,
+        policy: &ClipboardSharingPolicy,
+    ) -> Result<LocalClipboardObservationOutcome> {
+        if !policy.enabled {
+            return Ok(LocalClipboardObservationOutcome::Disabled);
+        }
         let initially_connected_peer_ids = self.connected_peer_ids().await;
-        let hash = match self.validated_clipboard_payload_hash(&payload).await? {
-            Some(hash) => hash,
-            None => return Ok(LocalClipboardObservationOutcome::Disabled),
-        };
+        let hash = validated_clipboard_payload_hash(&payload)?;
 
         {
             let mut sync = self.clipboard.sync.write().await;
@@ -754,6 +766,20 @@ impl AppState {
         peer_id: &str,
         payload: ClipboardPayload,
     ) -> Result<()> {
+        let policy = self.clipboard_sharing_policy().await;
+        self.enqueue_remote_clipboard_payload_with_policy(peer_id, payload, &policy)
+            .await
+    }
+
+    pub(crate) async fn enqueue_remote_clipboard_payload_with_policy(
+        &self,
+        peer_id: &str,
+        payload: ClipboardPayload,
+        policy: &ClipboardSharingPolicy,
+    ) -> Result<()> {
+        if !policy.enabled {
+            return Ok(());
+        }
         match &payload {
             ClipboardPayload::Text(text) => {
                 self.record_incoming_clipboard_text(peer_id, text).await;
@@ -764,10 +790,7 @@ impl AppState {
             }
         }
 
-        let hash = match self.validated_clipboard_payload_hash(&payload).await? {
-            Some(hash) => hash,
-            None => return Ok(()),
-        };
+        let hash = validated_clipboard_payload_hash(&payload)?;
 
         let mut sync = self.clipboard.sync.write().await;
         if sync.last_observed_hash.as_deref() == Some(hash.as_str()) {
@@ -798,6 +821,8 @@ impl AppState {
                 hash,
                 retry_count: 0,
             });
+        drop(sync);
+        self.notify_clipboard_broker_ready();
         Ok(())
     }
 
@@ -1013,9 +1038,9 @@ impl AppState {
             .ok_or_else(|| anyhow::anyhow!("invalid file path"))?;
 
         let shell_delivery = shell_intent.as_ref().map(|intent| intent.delivery);
-        let source_sequence = shell_intent
+        let clipboard_observation = shell_intent
             .as_ref()
-            .and_then(|intent| intent.clipboard_sequence);
+            .and_then(|intent| intent.clipboard_observation);
         let transfer_id = shell_intent
             .and_then(|intent| intent.transfer_id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -1085,11 +1110,17 @@ impl AppState {
         user_io.validate().await?;
         // Opening a large/slow source can overlap another clipboard change.
         // Never let the older file intent overtake that newer text/image/file.
-        let _observation = if source_sequence.is_some() {
-            Some(self.clipboard.observation.lock().await)
+        let _clipboard_admission = if let Some((_, generation)) = clipboard_observation {
+            let policy = self.clipboard_sharing_policy().await;
+            anyhow::ensure!(
+                policy.enabled && policy.generation == generation,
+                "clipboard sharing changed"
+            );
+            Some((policy, self.clipboard.observation.lock().await))
         } else {
             None
         };
+        let source_sequence = clipboard_observation.map(|(sequence, _)| sequence);
         if source_sequence.is_some_and(|sequence| {
             self.input_broker
                 .local_clipboard_sequence_is_obsolete(sequence)
@@ -1399,7 +1430,7 @@ impl AppState {
             return;
         };
 
-        queue.retain(|payload| !outbound_payload_has_transfer_id(payload, transfer_id));
+        queue.retain(|payload| payload.file_transfer_id() != Some(transfer_id));
         if queue.is_empty() {
             queue_map.remove(peer_id);
         }
@@ -1442,7 +1473,7 @@ impl AppState {
 
         let mut queue_map = self.transport.outgoing_bulk_payloads.write().await;
         if let Some(queue) = queue_map.get_mut(peer_id) {
-            queue.retain(|payload| !outbound_payload_has_transfer_id(payload, transfer_id));
+            queue.retain(|payload| payload.file_transfer_id() != Some(transfer_id));
             if queue.is_empty() {
                 queue_map.remove(peer_id);
             }
@@ -1490,7 +1521,7 @@ impl AppState {
             .read()
             .await
             .get(peer_id)
-            .is_some_and(|queue| queue.iter().any(outbound_payload_is_clipboard))
+            .is_some_and(|queue| queue.iter().any(OutboundPayload::is_clipboard))
     }
 
     pub(crate) async fn outgoing_clipboard_image_cursor_transfer_ids(
@@ -1907,16 +1938,6 @@ impl AppState {
             ),
             size_bytes: event_count as u64,
         });
-    }
-}
-
-fn outbound_payload_has_transfer_id(payload: &OutboundPayload, expected_transfer_id: &str) -> bool {
-    match payload {
-        OutboundPayload::FileStart { transfer_id, .. }
-        | OutboundPayload::FileChunk { transfer_id, .. }
-        | OutboundPayload::FileTransferCursor { transfer_id }
-        | OutboundPayload::FileEnd { transfer_id, .. } => transfer_id == expected_transfer_id,
-        _ => false,
     }
 }
 

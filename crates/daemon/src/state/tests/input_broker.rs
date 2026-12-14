@@ -1059,7 +1059,7 @@ async fn attach_fails_closed_when_daemon_owns_interactive_input() {
 async fn versioned_daemon_rejects_unversioned_or_old_broker_before_attach() {
     let (state, root) = service_mode_broker_state("boundless-broker-protocol-skew-test").await;
 
-    for revision in [0, ipc_api::INPUT_BROKER_PROTOCOL_REVISION + 1] {
+    for revision in [0, 9, ipc_api::INPUT_BROKER_PROTOCOL_REVISION + 1] {
         let outcome = state
             .attach_input_broker_versioned(
                 allowed_client(),
@@ -3648,6 +3648,159 @@ async fn broker_observations_feed_capture_state_and_release_synthesis() {
         "held keys reported by the broker must synthesize releases"
     );
 
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn clipboard_wake_tracks_arrivals_and_toggle_independently_of_input_pause() {
+    let (state, root) = service_mode_broker_state("boundless-clipboard-ready").await;
+    let peer = join_connected_peer(&state).await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    let token = &attach.broker_token;
+    assert!(
+        state
+            .exchange_input_broker(
+                allowed_client(),
+                token,
+                InputBrokerExchangeObservations {
+                    input_paused: true,
+                    ..Default::default()
+                }
+            )
+            .await
+            .accepted
+    );
+    let last_exchange = state.input_broker_relay().last_exchange_at_for_test();
+    let (enabled, epoch, cursor) = state
+        .wait_clipboard_broker_ready(allowed_client(), token, 0, false)
+        .await
+        .unwrap();
+    assert!(enabled);
+    for client in [
+        None,
+        verified_client(OTHER_USER_SID, 2),
+        verified_client(ALLOWED_USER_SID, 0),
+        restarted_client(),
+    ] {
+        assert!(
+            state
+                .wait_clipboard_broker_ready(client, token, cursor, false)
+                .await
+                .is_none()
+        );
+    }
+    let (arrival, ()) = tokio::join!(
+        biased;
+        state.wait_clipboard_broker_ready(allowed_client(), token, cursor, true),
+        async {
+            // The shell worker can check policy while the clipboard worker is parked.
+            assert_eq!(state.wait_clipboard_broker_ready(allowed_client(), token, cursor, false).await,
+                Some((true, epoch, cursor)));
+            assert!(state.wait_clipboard_broker_ready(allowed_client(), token, cursor, true).await.is_none());
+            state.enqueue_remote_clipboard_text(&peer, "ready".into()).await.unwrap();
+        }
+    );
+    let (true, same_epoch, next) = arrival.unwrap() else {
+        panic!("sharing disabled")
+    };
+    assert_eq!(same_epoch, epoch);
+    assert_ne!(next, cursor);
+    let (disabled, ()) = tokio::join!(
+        biased;
+        state.wait_clipboard_broker_ready(allowed_client(), token, next, true),
+        async { state.set_feature("share_clipboard".into(), false).await.unwrap(); }
+    );
+    let (false, off_epoch, off_cursor) = disabled.unwrap() else {
+        panic!("sharing still enabled")
+    };
+    assert_ne!(off_epoch, epoch);
+    assert_ne!(off_cursor, next);
+    state
+        .set_feature("share_clipboard".into(), true)
+        .await
+        .unwrap();
+    let new_policy = state
+        .wait_clipboard_broker_ready(allowed_client(), token, off_cursor, true)
+        .await
+        .unwrap();
+    assert!(new_policy.0);
+    assert_ne!(new_policy.1, off_epoch);
+    assert_ne!(new_policy.2, off_cursor);
+    assert_eq!(
+        state.input_broker_relay().last_exchange_at_for_test(),
+        last_exchange
+    );
+    let (invalidated, _) = tokio::join!(
+        biased;
+        state.wait_clipboard_broker_ready(allowed_client(), token, new_policy.2, true),
+        state.attach_input_broker(allowed_client(), "replacement".into(), true)
+    );
+    assert_eq!(invalidated, None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn clipboard_exchange_drops_staged_values_from_before_a_toggle() {
+    let (state, root) = service_mode_broker_state("boundless-clipboard-staged-toggle").await;
+    let peer = join_connected_peer(&state).await;
+    let attach = state
+        .attach_input_broker(allowed_client(), "broker".into(), true)
+        .await;
+    let token = &attach.broker_token;
+    let original = state.clipboard_sharing_policy().await.generation;
+    state
+        .set_feature("share_clipboard".into(), false)
+        .await
+        .unwrap();
+    for (enabled, generation) in [
+        (false, Some(original)),
+        (true, Some(original)),
+        (true, None),
+    ] {
+        state
+            .set_feature("share_clipboard".into(), enabled)
+            .await
+            .unwrap();
+        let stale = state
+            .exchange_clipboard_broker_at_generation(
+                allowed_client(),
+                token,
+                ClipboardBrokerObservation {
+                    local_payload: Some(ClipboardPayload::Text("old staged copy".into())),
+                    local_sequence: Some(40),
+                    apply_report: None,
+                    local_read_status: core_clipboard::ClipboardReadRejection::None,
+                    policy_generation: generation,
+                },
+            )
+            .await;
+        assert!(stale.accepted);
+        assert_eq!(
+            stale.local_payload_disposition,
+            ClipboardBrokerLocalPayloadDisposition::DeterministicRejected
+        );
+        assert!(stale.remote_payload.is_none());
+        assert!(state.drain_outgoing(&peer).await.is_empty());
+    }
+    // The rejected sequence must not supersede legitimate work in the new epoch.
+    let fresh = state
+        .exchange_clipboard_broker(
+            allowed_client(),
+            token,
+            Some(ClipboardPayload::Text("fresh copy".into())),
+            Some(41),
+            None,
+            core_clipboard::ClipboardReadRejection::None,
+        )
+        .await;
+    assert_eq!(
+        fresh.local_payload_disposition,
+        ClipboardBrokerLocalPayloadDisposition::Accepted
+    );
+    assert!(matches!(state.drain_outgoing(&peer).await.as_slice(),
+        [OutboundPayload::ClipboardText { text }] if text == "fresh copy"));
     let _ = std::fs::remove_dir_all(root);
 }
 

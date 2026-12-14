@@ -7,6 +7,21 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE},
 };
 
+mod change_listener;
+pub use change_listener::ClipboardChangeListener;
+
+/// The native clipboard changed after the broker observed its sequence.
+#[derive(Debug)]
+pub struct ClipboardSequenceChanged;
+
+impl std::fmt::Display for ClipboardSequenceChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("newer_clipboard_preserved")
+    }
+}
+
+impl std::error::Error for ClipboardSequenceChanged {}
+
 pub struct WindowsClipboardBackend;
 
 impl WindowsClipboardBackend {
@@ -15,6 +30,15 @@ impl WindowsClipboardBackend {
     }
 
     pub fn read_payload(&mut self) -> Result<Option<ClipboardPayload>> {
+        self.read_payload_inner(None)
+    }
+
+    /// Read only the value for which the broker obtained capture authority.
+    pub fn read_payload_at_sequence(&mut self, expected: u64) -> Result<Option<ClipboardPayload>> {
+        self.read_payload_inner(Some(expected))
+    }
+
+    fn read_payload_inner(&mut self, expected: Option<u64>) -> Result<Option<ClipboardPayload>> {
         use clipboard_win::{Format, formats};
         enum Captured {
             Png(Vec<u8>),
@@ -28,6 +52,9 @@ impl WindowsClipboardBackend {
         let captured = {
             let _clipboard = clipboard_win::Clipboard::new_attempts(3)
                 .map_err(|error| anyhow::anyhow!("clipboard is busy: {error}"))?;
+            if expected.is_some() {
+                checked_clipboard_sequence(expected)?;
+            }
             let png_format = png_format()?;
             if clipboard_win::is_format_avail(15) {
                 // Explorer selections belong exclusively to the file broker.
@@ -186,8 +213,12 @@ impl WindowsClipboardBackend {
 fn checked_clipboard_sequence(expected: Option<u64>) -> Result<u64> {
     let current =
         crate::shell_clipboard::sequence_number().context("clipboard observation unavailable")?;
+    validate_observed_sequence(expected, current)
+}
+
+pub(crate) fn validate_observed_sequence(expected: Option<u64>, current: u64) -> Result<u64> {
     if expected.is_some_and(|expected| current != expected) {
-        anyhow::bail!("newer_clipboard_preserved");
+        return Err(ClipboardSequenceChanged.into());
     }
     Ok(current)
 }
@@ -272,6 +303,14 @@ fn read_bounded_raw(format: u32, limit: usize, bitmap: bool) -> Result<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_observation_accepts_only_the_authorized_value_including_at_wraparound() {
+        let stale = validate_observed_sequence(Some(u32::MAX.into()), 1).unwrap_err();
+        assert!(stale.is::<ClipboardSequenceChanged>());
+        assert_eq!(validate_observed_sequence(Some(1), 1).unwrap(), 1);
+        assert_eq!(validate_observed_sequence(None, 1).unwrap(), 1);
+    }
 
     #[test]
     fn old_owner_callback_cannot_authorize_publication_after_revocation() {

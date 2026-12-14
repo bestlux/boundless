@@ -11,7 +11,8 @@ const SHELL_RECEIPT_LIFETIME: Duration = Duration::from_secs(120);
 pub(super) struct ShellFileSourceIntent {
     pub(super) delivery: ShellFileDelivery,
     pub(super) transfer_id: Option<String>,
-    pub(super) clipboard_sequence: Option<u64>,
+    // Windows sequence and daemon sharing generation at the time of the copy.
+    pub(super) clipboard_observation: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -79,6 +80,38 @@ impl ShellFileState {
 }
 
 impl AppState {
+    // Called under the clipboard policy write lock. Native drag receipts and
+    // transfers explicitly started from Files have their own lifetime.
+    pub(super) async fn clear_shell_clipboard_sharing(&self) {
+        let copies: Vec<_> = self
+            .outbound_file_transfers
+            .read()
+            .await
+            .iter()
+            .filter(|(_, transfer)| transfer.shell_delivery == Some(ShellFileDelivery::Clipboard))
+            .map(|(id, transfer)| (id.clone(), transfer.peer_id.clone()))
+            .collect();
+        for (id, peer_id) in copies {
+            if self
+                .cancel_outbound_file_transfer(&peer_id, &id, "clipboard_sharing_disabled")
+                .await
+            {
+                // The shell cancellation also releases a peer's partial file.
+                // It is peer-bound and may safely arrive before ShellFileStart.
+                self.send_shell_drag_control(&peer_id, &id, ShellDragPhase::Cancel)
+                    .await;
+            }
+        }
+        let mut files = self.shell_files.lock().await;
+        files.retain_receipts(|_, receipt| receipt.delivery == ShellFileDelivery::Drag);
+        files.outgoing_receipts.clear();
+        files.latest_outgoing_receipt = None;
+        files.attempted_targets.clear();
+        if files.source_drag.is_none() {
+            files.status.clear();
+        }
+    }
+
     pub(super) async fn shell_source_sequence_is_current(&self, sequence: u64) -> bool {
         self.shell_files
             .lock()
@@ -203,12 +236,29 @@ impl AppState {
             .and_then(|transfer| transfer.shell_delivery)
     }
 
+    #[cfg(test)]
     pub(crate) async fn admit_shell_file_receipt(
         &self,
         peer_id: &str,
         transfer_id: &str,
         drag: bool,
     ) -> Result<()> {
+        let policy = self.clipboard_sharing_policy().await;
+        self.admit_shell_file_receipt_with_policy(peer_id, transfer_id, drag, Some(&policy))
+            .await
+    }
+
+    pub(crate) async fn admit_shell_file_receipt_with_policy(
+        &self,
+        peer_id: &str,
+        transfer_id: &str,
+        drag: bool,
+        policy: Option<&ClipboardSharingPolicy>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            drag || policy.is_some_and(|policy| policy.enabled),
+            "clipboard_sharing_disabled"
+        );
         self.ensure_file_transfer_enabled().await?;
         if !self.file_transfer_auto_accept_trusted_peers().await {
             anyhow::bail!("receive_policy_denied");
@@ -287,11 +337,29 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn exchange_shell_file_broker(
         &self,
         verified_client: Option<InputBrokerClientIdentity>,
         broker_token: &str,
+        exchange: ShellFileExchange,
+    ) -> Result<ShellFileExchangeReply> {
+        let generation = self.clipboard_sharing_policy().await.generation;
+        self.exchange_shell_file_broker_at_generation(
+            verified_client,
+            broker_token,
+            exchange,
+            Some(generation),
+        )
+        .await
+    }
+
+    pub(crate) async fn exchange_shell_file_broker_at_generation(
+        &self,
+        verified_client: Option<InputBrokerClientIdentity>,
+        broker_token: &str,
         mut exchange: ShellFileExchange,
+        policy_generation: Option<u64>,
     ) -> Result<ShellFileExchangeReply> {
         if self
             .input_broker_client_rejection(&verified_client)
@@ -309,10 +377,6 @@ impl AppState {
                 ..Default::default()
             });
         }
-        if exchange.source_path.is_some() || exchange.source_error.is_some() {
-            self.observe_local_shell_clipboard(exchange.clipboard_sequence)
-                .await;
-        }
         let active_peer_id = self.active_input_capture_target().await;
         let enabled = self.ensure_file_transfer_enabled().await.is_ok();
         let failed: HashSet<String> = self
@@ -328,6 +392,14 @@ impl AppState {
             })
             .map(|record| record.transfer_id.clone())
             .collect();
+        let policy = self.clipboard_sharing_policy().await;
+        if !policy.enabled || policy_generation != Some(policy.generation) {
+            exchange.source_path = None;
+            exchange.source_error = None;
+        } else if exchange.source_path.is_some() || exchange.source_error.is_some() {
+            self.observe_local_shell_clipboard(exchange.clipboard_sequence)
+                .await;
+        }
         let mut files = self.shell_files.lock().await;
         let mut abandoned = Vec::new();
         let mut receipt_result = None;
@@ -441,7 +513,7 @@ impl AppState {
                     if path.len() <= 65536 && !files.attempted_targets.contains(peer) =>
                 {
                     files.attempted_targets.insert(peer.to_string());
-                    Some((peer.to_string(), path))
+                    Some((peer.to_string(), path, policy.generation))
                 }
                 (None, Some(_)) if files.attempted_targets.is_empty() => {
                     files.status =
@@ -455,6 +527,7 @@ impl AppState {
             None
         };
         drop(files);
+        drop(policy);
         if let Some((peer_id, transfer_id, result)) = receipt_result {
             self.queue_outgoing_input_payload(
                 &peer_id,
@@ -470,7 +543,7 @@ impl AppState {
                 .await;
         }
         self.process_shell_drag_events(exchange.drag_events).await;
-        if let Some((peer_id, path)) = send {
+        if let Some((peer_id, path, generation)) = send {
             let result = self
                 .queue_file_from_path_with_delivery(
                     &peer_id,
@@ -479,11 +552,13 @@ impl AppState {
                     Some(ShellFileSourceIntent {
                         delivery: ShellFileDelivery::Clipboard,
                         transfer_id: None,
-                        clipboard_sequence: Some(exchange.clipboard_sequence),
+                        clipboard_observation: Some((exchange.clipboard_sequence, generation)),
                     }),
                 )
                 .await;
-            if let Err(error) = result {
+            if let Err(error) = result
+                && self.clipboard_sharing_policy().await.generation == generation
+            {
                 self.shell_files.lock().await.status = {
                     // User-facing status deliberately excludes OS error paths.
                     if error.to_string().contains("regular file") {
@@ -498,12 +573,17 @@ impl AppState {
         }
         let (edges, drag_commands, remote_drag_lease) = self.shell_drag_projection(enabled).await;
         let accepts_files = self.file_transfer_auto_accept_trusted_peers().await;
+        let policy = self.clipboard_sharing_policy().await;
         // Hold the read guard through receipt projection. FileStart retires the
         // old ordinary apply before admitting its receipt, and apply reporting
         // advances the expected sequence before removing this barrier.
         let clipboard = self.clipboard.sync.read().await;
         let files = self.shell_files.lock().await;
-        let receipt = if enabled && accepts_files && clipboard.retired_broker_apply.is_none() {
+        let receipt = if policy.enabled
+            && enabled
+            && accepts_files
+            && clipboard.retired_broker_apply.is_none()
+        {
             files
                 .receipts
                 .iter()
@@ -525,6 +605,8 @@ impl AppState {
         };
         Ok(ShellFileExchangeReply {
             accepted: true,
+            sharing_enabled: policy.enabled,
+            policy_generation: Some(policy.generation),
             status: files.status.clone(),
             active_peer_id,
             receipt,

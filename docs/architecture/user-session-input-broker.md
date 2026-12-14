@@ -302,10 +302,17 @@ Clipboard (service mode with broker attached):
 1. The daemon clipboard runtime does not touch the session-0 clipboard. It
    exposes `clipboard_backend=broker_unavailable` until a fresh authorized
    broker is attached, then `clipboard_backend=user_session_broker`.
-2. The tray broker runs a separate `ExchangeClipboardBroker` loop from the
-   8/40 ms input exchange, polls `GetClipboardSequenceNumber` in the user
-   session, reads changed payloads with the shared Windows clipboard backend,
-   and sends one local payload per exchange.
+2. The tray clipboard worker wakes on a Windows clipboard change or on a
+   daemon notification of incoming clipboard work. It checks the attached
+   broker's current sharing policy with `WaitClipboardBrokerReady` before
+   reading local content. The tray samples the Windows sequence counter before
+   requesting permission, then checks it again under the clipboard lock before
+   fetching bytes. A read authorized just before disable can finish for that
+   sequence. A newer copy requires fresh permission. The first observation after
+   attachment or re-enable establishes the sequence baseline. The tray keeps a
+   200 ms poll for missed notifications. It submits the policy generation with each
+   `ExchangeClipboardBroker` request. Toggling sharing invalidates that
+   generation, including when it is switched off and back on between reads.
 3. The daemon queues broker-observed local payloads through the existing
    clipboard validation, dedupe, echo suppression, replay, and peer outbound
    queue logic.
@@ -334,9 +341,10 @@ Clipboard (service mode with broker attached):
 - Attach is rejected unless the daemon was started in service-session mode
   (`InputRuntimeMode::ServiceSessionUnsupported`); a user-session daemon owns
   capture directly and a broker would double-capture.
-- Attach also negotiates an exact broker protocol revision. An older tray is
-  rejected before it can lock input; a newer tray rejects an unversioned older
-  daemon and performs bounded cleanup if that daemon already issued a token.
+- Attach requires matching local broker revisions before the tray starts its
+  clipboard workers or locks input. Revision 10 adds clipboard policy preflight.
+  If an older daemon issues a token during a mismatched attach, the tray
+  performs bounded cleanup.
 - Held-input restore is separately authorized by an epoch-scoped daemon
   generation. The generation is issued with an inject batch and revalidated on
   every exchange while a key or button remains down; it is never inferred from
@@ -416,8 +424,7 @@ separately.
 
 - The tray keeps its 8 ms active / 40 ms idle poll for outgoing capture,
   heartbeat and recovery. A readiness error restores that schedule for the
-  attachment. An older revision-9 service omits the optional capability and
-  an older tray ignores it. During native backpressure the tray uses the
+  attachment. During native backpressure the tray uses the
   ordinary poll to revalidate and retry. The [local receiver-wake benchmark](../validation/receiver-wake-2026-11-30.md)
   measures the service and tray exchange. Physical two-PC timing and escape
   tests remain open.

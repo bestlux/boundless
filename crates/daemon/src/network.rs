@@ -1674,6 +1674,166 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn receive_silence_before_hello_is_not_extended_by_undecodable_frames() {
+        let (state, peer_id, root) = state_with_peer_for_queue_test().await;
+        let (stream, mut remote) = TransportFaultHarness::pair();
+        let session = tokio::spawn(run_authenticated_session(
+            state.clone(),
+            peer_id.clone(),
+            stream,
+            true,
+            None,
+        ));
+        remote
+            .read_until("local hello", |frame| {
+                matches!(frame, WireMessage::Hello { .. })
+            })
+            .await;
+        time::advance(Duration::from_secs(4)).await;
+        remote.inner.write_all(&[0, 0, 0, 1, 0xff]).await.unwrap();
+        time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            state
+                .transport_events()
+                .await
+                .iter()
+                .any(|event| event.kind == "transport_frame_rejected"
+                    && event.detail.contains("decode_failed"))
+        );
+        time::timeout(Duration::from_millis(2100), session)
+            .await
+            .expect("missing Hello cannot keep the claim")
+            .unwrap()
+            .unwrap();
+        assert!(!state.has_active_transport_session(&peer_id));
+        assert!(
+            state
+                .transport_events()
+                .await
+                .iter()
+                .any(|event| event.kind == "transport_session_timed_out"
+                    && event.detail.contains("negotiated=false"))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receive_silence_deadline_keeps_idle_heartbeat_only_session_alive() {
+        let (state, peer_id, root) = state_with_ordered_peer_for_queue_test("z-local", "a-peer");
+        let (stream, mut remote) = TransportFaultHarness::pair();
+        let session = tokio::spawn(run_authenticated_session(
+            state.clone(),
+            peer_id.clone(),
+            stream,
+            false,
+            None,
+        ));
+        remote.send_frame(remote_hello(&peer_id)).await;
+        remote
+            .read_until("hello ack", |frame| {
+                matches!(frame, WireMessage::HelloAck { accepted: true, .. })
+            })
+            .await;
+        for _ in 0..8 {
+            time::sleep(DEFAULT_TRANSPORT_TUNING.heartbeat_interval).await;
+            remote
+                .send_frame(WireMessage::Heartbeat {
+                    machine_id: peer_id.clone(),
+                    timestamp_unix_ms: 0, // Never use the remote clock for expiry.
+                })
+                .await;
+        }
+        assert!(state.get_peer(&peer_id).await.unwrap().connected);
+        assert!(state.has_active_transport_session(&peer_id));
+        remote.disconnect().await;
+        session.await.unwrap().unwrap();
+        assert!(
+            !state
+                .transport_events()
+                .await
+                .iter()
+                .any(|event| event.kind == "transport_session_timed_out")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receive_silence_releases_capture_and_queued_injection_despite_successful_writes() {
+        let (state, peer_id, root) = state_with_ordered_peer_for_queue_test("z-local", "a-peer");
+        let (stream, mut remote) = TransportFaultHarness::pair();
+        let session = tokio::spawn(run_authenticated_session(
+            state.clone(),
+            peer_id.clone(),
+            stream,
+            false,
+            None,
+        ));
+        remote.send_frame(remote_hello(&peer_id)).await;
+        remote
+            .read_until("hello ack", |frame| {
+                matches!(frame, WireMessage::HelloAck { accepted: true, .. })
+            })
+            .await;
+        assert!(state.claim_input_owner(&peer_id, false).await.unwrap());
+        state
+            .set_input_capture_target(Some(&peer_id))
+            .await
+            .unwrap();
+
+        // Ordinary input also proves liveness when a heartbeat was delayed.
+        time::advance(Duration::from_secs(4)).await;
+        remote
+            .send_frame(WireMessage::InputFrame {
+                machine_id: peer_id.clone(),
+                sequence: 1,
+                timestamp_unix_ms: Utc::now().timestamp_millis(),
+                events: vec![WireInputEvent::MouseMove { dx: 2, dy: 1 }],
+            })
+            .await;
+        time::timeout(Duration::from_millis(100), async {
+            while !state.has_pending_inject_input_frames().await {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("input accepted before silence");
+
+        time::advance(Duration::from_secs(5)).await;
+        state
+            .queue_input_events(&peer_id, vec![InputEvent::MouseMove { dx: 3, dy: 2 }])
+            .await
+            .unwrap();
+        remote
+            .read_until("still writable after two missed heartbeats", |frame| {
+                matches!(frame, WireMessage::InputFrame { .. })
+            })
+            .await;
+        assert!(state.get_peer(&peer_id).await.unwrap().connected);
+        assert!(state.input_capture_target().await.is_some());
+
+        // Leave the stream open. Neither a successful send nor a partial
+        // inbound header should buy the old connection another interval.
+        remote.inner.write_all(&[0, 0]).await.unwrap();
+        time::advance(Duration::from_millis(1050)).await;
+        time::timeout(Duration::from_millis(100), session)
+            .await
+            .expect("silent connection should relinquish ownership after six seconds")
+            .expect("session task")
+            .expect("normal session shutdown");
+        assert!(!state.has_active_transport_session(&peer_id));
+        assert!(!state.get_peer(&peer_id).await.unwrap().connected);
+        assert!(state.input_capture_target().await.is_none());
+        assert!(state.input_owner().await.is_none());
+        assert!(!state.has_pending_inject_input_frames().await);
+        assert!(
+            state.transport_events().await.iter().any(
+                |event| event.peer_id == peer_id && event.kind == "transport_session_timed_out"
+            )
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn reverse_initiated_session_flushes_input_queued_after_hello() {
         let (state, peer_id, root) = state_with_ordered_peer_for_queue_test("z-local", "a-peer");
@@ -1727,6 +1887,70 @@ mod tests {
             .expect("reverse session task joins")
             .expect("disconnect closes reverse session cleanly");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn disabled_receiver_drains_image_and_delivers_following_explicit_file() {
+        let (sender, receiver_id, sender_root) =
+            state_with_ordered_peer_for_queue_test("a-machine", "b-machine");
+        let (receiver, sender_id, receiver_root) =
+            state_with_ordered_peer_for_queue_test("b-machine", "a-machine");
+        receiver
+            .set_feature("share_clipboard".into(), false)
+            .await
+            .unwrap();
+        let inbox = receiver_root.join("received");
+        let mut config = receiver.file_transfer_config().await;
+        config.receive_dir = inbox.display().to_string();
+        config.auto_accept_trusted_peers = true;
+        receiver.update_file_transfer_config(config).await.unwrap();
+
+        let contents = b"explicit file behind clipboard image";
+        let file = sender_root.join("example.txt");
+        std::fs::write(&file, contents).unwrap();
+        sender
+            .queue_clipboard_image(&receiver_id, synthetic_png_payload(64 * 1024, 0x7f))
+            .await
+            .unwrap();
+        sender
+            .queue_file_from_path(&receiver_id, &file)
+            .await
+            .unwrap();
+        let (outgoing, incoming) = tokio::io::duplex(16 * 1024);
+        let sender_session = tokio::spawn(run_authenticated_session(
+            sender.clone(),
+            receiver_id.clone(),
+            outgoing,
+            true,
+            None,
+        ));
+        let receiver_session = tokio::spawn(run_authenticated_session(
+            receiver.clone(),
+            sender_id,
+            incoming,
+            false,
+            None,
+        ));
+
+        time::timeout(Duration::from_secs(3), async {
+            while !inbox.join("example.txt").exists() || sender.outgoing_bulk_queue_len(&receiver_id).await > 0 {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("disabled clipboard receiver must release the sending cursor and accept the explicit file behind it");
+        assert_eq!(std::fs::read(inbox.join("example.txt")).unwrap(), contents);
+        assert!(receiver.dequeue_remote_clipboard_payload().await.is_none());
+        assert!(
+            sender
+                .transport_events()
+                .await
+                .iter()
+                .any(|event| event.kind == "clipboard_image" && event.direction == "outgoing")
+        );
+        sender_session.abort();
+        receiver_session.abort();
+        let _ = tokio::join!(sender_session, receiver_session);
+        std::fs::remove_dir_all(sender_root).unwrap();
+        std::fs::remove_dir_all(receiver_root).unwrap();
     }
 
     #[tokio::test]
@@ -2460,6 +2684,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clipboard_toggle_revokes_drained_frames_and_failed_write_retries() {
+        for break_connection in [false, true] {
+            let (state, peer, root) = state_with_peer_for_queue_test().await;
+            state
+                .queue_outgoing_bulk_payload(
+                    &peer,
+                    OutboundPayload::LayoutMatrix {
+                        matrix_spec: "local,peer".into(),
+                    },
+                )
+                .await;
+            let stale = if break_connection {
+                OutboundPayload::ClipboardImageCursor {
+                    transfer_id: "old-cursor".into(),
+                    image_bmp: minimal_bmp_payload().into(),
+                    offset_bytes: 0,
+                }
+            } else {
+                OutboundPayload::ClipboardText { text: "old".into() }
+            };
+            state.queue_outgoing_bulk_payload(&peer, stale).await;
+
+            // One byte of duplex capacity stops the first layout frame after
+            // both payloads have left the peer queue, before clipboard egress.
+            let (mut writer, mut reader) = tokio::io::duplex(1);
+            let send = async {
+                let result = flush_outgoing_payloads(
+                    &state,
+                    "local",
+                    Some(&peer),
+                    PROTOCOL_CURRENT,
+                    &mut writer,
+                )
+                .await;
+                drop(writer);
+                result
+            };
+            let revoke = async {
+                let mut wire = vec![reader.read_u8().await.unwrap()];
+                assert_eq!(state.outgoing_bulk_queue_len(&peer).await, 0);
+                state
+                    .set_feature("share_clipboard".into(), false)
+                    .await
+                    .unwrap();
+                state
+                    .set_feature("share_clipboard".into(), true)
+                    .await
+                    .unwrap();
+                if !break_connection {
+                    reader.read_to_end(&mut wire).await.unwrap();
+                }
+                drop(reader);
+                wire
+            };
+            let (result, wire) = tokio::join!(send, revoke);
+            let retried = state.drain_outgoing_bulk(&peer, usize::MAX).await;
+            if break_connection {
+                assert!(result.is_err());
+                assert!(matches!(
+                    retried.as_slice(),
+                    [OutboundPayload::LayoutMatrix { .. }]
+                ));
+            } else {
+                result.unwrap();
+                assert!(retried.is_empty());
+                assert!(matches!(
+                    decode_written_frames(&wire).as_slice(),
+                    [WireMessage::LayoutMatrix { .. }]
+                ));
+            }
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn file_write_failure_only_retries_suffix_after_committed_clipboard() {
+        let (state, peer, root) = state_with_peer_for_queue_test().await;
+        state
+            .queue_clipboard_text(&peer, "committed".into())
+            .await
+            .unwrap();
+        let path = root.join("queued.txt");
+        std::fs::write(&path, b"queued file").unwrap();
+        let id = state.queue_file_from_path(&peer, &path).await.unwrap();
+        // The clipboard write and its flush succeed. The file's first write fails.
+        let mut writer = FailAfterCallsWriter::new(3);
+        flush_outgoing_payloads(&state, "local", Some(&peer), PROTOCOL_CURRENT, &mut writer)
+            .await
+            .unwrap_err();
+        let retry = state.drain_outgoing_bulk(&peer, usize::MAX).await;
+        assert!(matches!(retry.as_slice(), [
+            OutboundPayload::FileStart { transfer_id: start, .. },
+            OutboundPayload::FileTransferCursor { transfer_id: cursor },
+        ] if start == &id && cursor == &id));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn clipboard_revocation_does_not_wait_for_next_explicit_file_read() {
+        let (state, peer, root) = state_with_peer_for_queue_test().await;
+        let path = root.join("blocked.txt");
+        std::fs::write(&path, b"explicit file").unwrap();
+        let id = state.queue_file_from_path(&peer, &path).await.unwrap();
+        let release = state.stall_outbound_source_for_test(&id).await;
+        // Model the open file cursor after its FileStart and first peer credit.
+        state.drain_outgoing_bulk(&peer, usize::MAX).await;
+        state
+            .queue_clipboard_text(&peer, "allowed before toggle".into())
+            .await
+            .unwrap();
+        state
+            .queue_outgoing_bulk_payload(
+                &peer,
+                OutboundPayload::FileTransferCursor {
+                    transfer_id: id.clone(),
+                },
+            )
+            .await;
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        let send = async {
+            let mut flow = peer_transport::OutboundTransferFlows::new();
+            peer_transport::register_outbound_transfer_flow(&mut flow, id.clone());
+            flow.get_mut(&id).unwrap().available_chunk_credits = 1;
+            let result = super::outbound::flush_outgoing_bulk_payloads_with_buffer(
+                &state,
+                "local",
+                Some(&peer),
+                PROTOCOL_CURRENT,
+                4,
+                &mut flow,
+                &mut writer,
+                &mut Vec::new(),
+            )
+            .await;
+            drop(writer);
+            result.unwrap();
+        };
+        let revoke = async {
+            let mut wire = vec![reader.read_u8().await.unwrap()];
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                state.set_feature("share_clipboard".into(), false),
+            )
+            .await
+            .expect("disabling clipboard must finish while the explicit file is stalled")
+            .unwrap();
+            release.send(()).unwrap();
+            reader.read_to_end(&mut wire).await.unwrap();
+            assert!(matches!(decode_written_frames(&wire).as_slice(), [
+                WireMessage::ClipboardText { .. }, WireMessage::FileChunk { data, .. }, WireMessage::FileEnd { .. }
+            ] if data == b"explicit file"));
+        };
+        tokio::join!(send, revoke);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn flush_sends_layout_matrix_payload() {
         let (state, peer_id, root) = state_with_peer_for_queue_test().await;
 
@@ -2938,7 +3319,7 @@ mod tests {
             .get_mut(&latest_transfer_id)
             .expect("latest transfer retained");
         latest.bytes_received = 1;
-        latest.data.push(7);
+        latest.data.as_mut().unwrap().push(7);
         assert!(
             handle_clipboard_image_start(
                 &state,
@@ -2958,7 +3339,7 @@ mod tests {
             .expect("same-id restart retained");
         assert_eq!(restarted.total_bytes, 96);
         assert_eq!(restarted.bytes_received, 0);
-        assert!(restarted.data.is_empty());
+        assert!(restarted.data.as_ref().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(root);
     }

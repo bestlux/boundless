@@ -6,13 +6,15 @@ Use **Sharing** to choose what crosses between paired PCs. Clipboard sharing and
 
 Clipboard sharing sends text and supported image pixels between paired PCs. Both PCs need clipboard sharing enabled, a live authenticated connection and the same protocol-4.6 build. A received update is suppressed from the return path so it does not loop between peers.
 
+Turning off **Share clipboard** stops new automatic clipboard reads and clears pending clipboard sends, including copies waiting for a peer to reconnect. It leaves the current contents of the Windows clipboard in place. After turning sharing back on, make a fresh copy to share it.
+
 For images copied from applications such as Discord or ShareX, the Windows reader prefers PNG and also accepts supported Windows bitmap formats. The receiver publishes PNG and Windows bitmap representations for destination applications. Copy an image, move to the other PC, and paste in the destination application. The matching-build Discord/ShareX → Slack acceptance test is still recorded as pending in the [verification record](../validation/desktop-workflows-2026-09-06.md).
 
 Encoded images are limited to 16 MiB, with a separate decoded limit of 33,554,432 pixels / 128 MiB RGBA and a maximum width or height of 16,384 pixels. A compressed file's size does not establish its decoded size. Sharing reports rejected or failed image operations; a transport receipt alone does not prove an application can paste the image.
 
 ## Copy one Explorer file
 
-The desktop workflow candidate supports one local regular file. In Explorer, copy the file, move control to the destination PC, wait for its receipt to finish, and paste in Explorer. This uses file-transfer policy and the configured receive folder. It does not convert copied image pixels into an Explorer file.
+Enable both clipboard sharing and file transfer to copy one local regular file through Explorer. Copy the file, move control to the destination PC, wait for its receipt to finish, and paste in Explorer. The receiver uses the configured receive folder. **Files → Send file…** and edge dragging use the file-transfer setting independently of clipboard sharing.
 
 The file is offered to the selected control target, rather than every paired PC. A newer clipboard choice on the receiving PC supersedes a pending file publication. The source file remains in place. Cut/move, folders, multiple-file selections and network paths have a visible unsupported outcome; use **Files → Send file…** for an explicit supported send. Pasting before receipt completes can still use the previous clipboard, so wait for Files to report completion.
 

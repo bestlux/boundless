@@ -449,6 +449,88 @@ async fn rejected_copy_attempt_cannot_inherit_older_file_readiness() {
 }
 
 #[tokio::test]
+async fn revoked_shell_observations_cannot_send_or_publish_a_copied_file() {
+    let (state, root, peer, token) = fixture().await;
+    state
+        .config
+        .write()
+        .await
+        .file_transfer
+        .auto_accept_trusted_peers = true;
+    let old_generation = state.clipboard_sharing_policy().await.generation;
+    let incoming = uuid::Uuid::new_v4().to_string();
+    let drag = uuid::Uuid::new_v4().to_string();
+    state
+        .admit_shell_file_receipt(&peer, &incoming, false)
+        .await
+        .unwrap();
+    state
+        .complete_shell_file_receipt(&peer, &incoming, &root.join("received.txt"), None)
+        .await;
+    state
+        .set_feature("share_clipboard".into(), false)
+        .await
+        .unwrap();
+    assert!(
+        state
+            .admit_shell_file_receipt(&peer, &incoming, false)
+            .await
+            .is_err()
+    );
+    state
+        .admit_shell_file_receipt(&peer, &drag, true)
+        .await
+        .expect("independent native drag");
+    for enabled in [false, true] {
+        if enabled {
+            state
+                .set_feature("share_clipboard".into(), true)
+                .await
+                .unwrap();
+        }
+        for (source_path, source_error) in [
+            (
+                Some(root.join("fixture.txt").to_string_lossy().into_owned()),
+                None,
+            ),
+            (None, Some("single_file_only".into())),
+        ] {
+            let reply = state
+                .exchange_shell_file_broker_at_generation(
+                    client(),
+                    &token,
+                    ShellFileExchange {
+                        clipboard_sequence: 8,
+                        native_available: true,
+                        source_path,
+                        source_error,
+                        ..Default::default()
+                    },
+                    Some(old_generation),
+                )
+                .await
+                .unwrap();
+            assert!(reply.accepted);
+            assert_eq!(reply.sharing_enabled, enabled);
+            assert_eq!(
+                reply.policy_generation,
+                Some(state.clipboard_sharing_policy().await.generation)
+            );
+            assert_ne!(reply.policy_generation, Some(old_generation));
+            assert!(reply.receipt.is_none());
+            assert!(reply.status.is_empty());
+            let files = state.shell_files.lock().await;
+            assert!(files.attempted_targets.is_empty());
+            assert!(files.receipts.contains_key(&drag));
+            assert!(!files.receipts.contains_key(&incoming));
+        }
+    }
+    assert!(!state.input_broker.local_clipboard_sequence_is_obsolete(7));
+    assert_eq!(state.outbound_file_transfer_count().await, 0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn receipt_requires_consent_and_preserves_admission_sequence_and_peer() {
     let (state, root, peer, token) = fixture().await;
     let id = uuid::Uuid::new_v4().to_string();
@@ -675,6 +757,7 @@ async fn shell_source_uses_retained_user_handle_and_existing_transfer_policy() {
         .expect("peer");
     let path = root.join("source.txt");
     std::fs::write(&path, b"fixture file").expect("fixture file");
+    let generation = state.clipboard_sharing_policy().await.generation;
     state.input_broker.accept_local_clipboard_sequence(10);
     let superseded = state
         .queue_file_from_path_with_delivery(
@@ -684,7 +767,7 @@ async fn shell_source_uses_retained_user_handle_and_existing_transfer_policy() {
             Some(ShellFileSourceIntent {
                 delivery: ShellFileDelivery::Clipboard,
                 transfer_id: None,
-                clipboard_sequence: Some(9),
+                clipboard_observation: Some((9, generation)),
             }),
         )
         .await
@@ -700,7 +783,7 @@ async fn shell_source_uses_retained_user_handle_and_existing_transfer_policy() {
             Some(ShellFileSourceIntent {
                 delivery: ShellFileDelivery::Clipboard,
                 transfer_id: None,
-                clipboard_sequence: None,
+                clipboard_observation: Some((11, generation)),
             }),
         )
         .await
@@ -715,13 +798,60 @@ async fn shell_source_uses_retained_user_handle_and_existing_transfer_policy() {
             .await
             .is_none()
     );
+    let explicit = state.queue_file_from_path(&peer, &path).await.unwrap();
+    state
+        .set_feature("share_clipboard".into(), false)
+        .await
+        .unwrap();
+    assert_eq!(state.outbound_file_transfer_count().await, 1);
+    let queue = state.drain_outgoing(&peer).await;
+    assert!(queue.iter().any(|p| matches!(p, OutboundPayload::ShellDragControl { transfer_id, phase: ShellDragPhase::Cancel } if transfer_id == &id)));
+    assert!(queue.iter().any(
+        |p| matches!(p, OutboundPayload::FileStart { transfer_id, .. } if transfer_id == &explicit)
+    ));
+    assert!(!queue.iter().any(|p| matches!(p, OutboundPayload::FileStart { transfer_id, .. } | OutboundPayload::FileTransferCursor { transfer_id } if transfer_id == &id)));
+    state
+        .set_feature("share_clipboard".into(), true)
+        .await
+        .unwrap();
+    let stale = state
+        .queue_file_from_path_with_delivery(
+            &peer,
+            &path,
+            None,
+            Some(ShellFileSourceIntent {
+                delivery: ShellFileDelivery::Clipboard,
+                transfer_id: None,
+                clipboard_observation: Some((11, generation)),
+            }),
+        )
+        .await;
+    assert!(
+        stale.is_err(),
+        "a file opened in an old generation cannot enter a new queue"
+    );
+    assert_eq!(state.outbound_file_transfer_count().await, 1);
+    let current_generation = state.clipboard_sharing_policy().await.generation;
+    let new_copy = state
+        .queue_file_from_path_with_delivery(
+            &peer,
+            &path,
+            None,
+            Some(ShellFileSourceIntent {
+                delivery: ShellFileDelivery::Clipboard,
+                transfer_id: None,
+                clipboard_observation: Some((12, current_generation)),
+            }),
+        )
+        .await
+        .expect("new copy after enabling sharing");
     state
         .set_feature("transfer_file".into(), false)
         .await
         .expect("disable");
     assert!(
         state
-            .outbound_shell_file_delivery(&peer, &id)
+            .outbound_shell_file_delivery(&peer, &new_copy)
             .await
             .is_none()
     );
@@ -734,7 +864,7 @@ async fn shell_source_uses_retained_user_handle_and_existing_transfer_policy() {
                 Some(ShellFileSourceIntent {
                     delivery: ShellFileDelivery::Clipboard,
                     transfer_id: None,
-                    clipboard_sequence: None
+                    clipboard_observation: Some((13, current_generation)),
                 })
             )
             .await
@@ -915,6 +1045,25 @@ async fn cancel_before_file_start_is_peer_bound_and_prevents_delayed_restart() {
         .admit_shell_file_receipt("another-peer", &id, true)
         .await
         .expect("another peer does not share cancellation scope");
+    let copy = uuid::Uuid::new_v4().to_string();
+    state
+        .admit_shell_file_receipt(&peer, &copy, false)
+        .await
+        .unwrap();
+    state
+        .receive_shell_drag_control("another-peer", &copy, ShellDragPhase::Cancel)
+        .await;
+    assert!(state.shell_files.lock().await.receipts.contains_key(&copy));
+    state
+        .receive_shell_drag_control(&peer, &copy, ShellDragPhase::Cancel)
+        .await;
+    assert!(!state.shell_files.lock().await.receipts.contains_key(&copy));
+    assert!(
+        state
+            .admit_shell_file_receipt(&peer, &copy, false)
+            .await
+            .is_err()
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 

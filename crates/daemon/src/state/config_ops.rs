@@ -466,6 +466,18 @@ impl AppState {
     }
 
     pub async fn set_feature(&self, name: String, enabled: bool) -> Result<()> {
+        if name == "share_clipboard" {
+            // Once persistence starts, finish invalidating queues and runtime
+            // authorization even if the settings client disconnects.
+            let state = self.clone();
+            return tokio::spawn(async move { state.apply_feature(name, enabled).await })
+                .await
+                .context("clipboard settings task failed")?;
+        }
+        self.apply_feature(name, enabled).await
+    }
+
+    async fn apply_feature(&self, name: String, enabled: bool) -> Result<()> {
         match name.as_str() {
             "share_clipboard" | "transfer_file" | "share_input" | "easy_mouse" | "wrap_mouse" => {}
             "same_subnet_only" | "validate_remote_ip" => {
@@ -483,6 +495,11 @@ impl AppState {
             None
         };
         let feature_name = name.clone();
+        let clipboard_transition = if name == "share_clipboard" {
+            Some(self.clipboard.policy.write().await)
+        } else {
+            None
+        };
         let previously_enabled = self
             .mutate_config_and_save(|config| {
                 let previously_enabled =
@@ -504,8 +521,19 @@ impl AppState {
             drop(authorization);
             self.notify_input_inject_wake("share_input_toggled");
             self.notify_input_capture_wake("share_input_toggled");
-        } else if name == "share_clipboard" && !enabled {
-            self.clipboard.clear().await;
+        } else if let Some(mut policy) = clipboard_transition {
+            if policy.enabled != enabled {
+                policy.enabled = enabled;
+                policy.generation += 1;
+                if !enabled {
+                    self.clipboard.clear().await;
+                    self.prune_stale_outgoing_clipboard_payloads().await;
+                    self.clear_shell_clipboard_sharing().await;
+                    self.notify_outgoing_flush_signal();
+                }
+                drop(policy);
+                self.notify_clipboard_broker_ready();
+            }
         } else if name == "transfer_file" && !enabled {
             let transfers = self
                 .outbound_file_transfers

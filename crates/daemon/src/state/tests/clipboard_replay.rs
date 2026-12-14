@@ -1,6 +1,141 @@
 use super::*;
 
 #[tokio::test]
+async fn disconnected_settings_client_still_finishes_clipboard_revocation() {
+    let root = std::env::temp_dir().join(format!(
+        "boundless-clipboard-client-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let state =
+        AppState::load_or_create_with_paths(root.join("config.json"), root.join("security"))
+            .unwrap();
+    state
+        .queue_outgoing_bulk_payload(
+            "peer",
+            OutboundPayload::ClipboardText { text: "old".into() },
+        )
+        .await;
+    let queue = state.transport.outgoing_bulk_payloads.read().await;
+    let toggle = tokio::spawn({
+        let state = state.clone();
+        async move { state.set_feature("share_clipboard".into(), false).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while state.feature_map().await.get("share_clipboard") != Some(&false) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    toggle.abort();
+    assert!(toggle.await.unwrap_err().is_cancelled());
+    drop(queue);
+    assert!(!state.clipboard_sharing_policy().await.enabled);
+    assert_eq!(state.outgoing_bulk_queue_len("peer").await, 0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn clipboard_policy_uses_persisted_setting_and_tracks_resets() {
+    let root = std::env::temp_dir().join(format!(
+        "boundless-clipboard-reset-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let load = || {
+        AppState::load_or_create_with_paths(root.join("config.json"), root.join("security"))
+            .unwrap()
+    };
+    load()
+        .set_feature("share_clipboard".into(), false)
+        .await
+        .unwrap();
+    let state = load();
+    let initial = *state.clipboard_sharing_policy().await;
+    assert!(!initial.enabled);
+    state
+        .set_feature("share_clipboard".into(), false)
+        .await
+        .unwrap();
+    assert_eq!(*state.clipboard_sharing_policy().await, initial);
+    state.safe_reset(true, false).await.unwrap();
+    let after_network_reset = *state.clipboard_sharing_policy().await;
+    assert!(!after_network_reset.enabled);
+    assert_ne!(after_network_reset.generation, initial.generation);
+    state.safe_reset(false, true).await.unwrap();
+    let after_reset = *state.clipboard_sharing_policy().await;
+    assert!(after_reset.enabled);
+    assert_ne!(after_reset.generation, after_network_reset.generation);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn disabling_clipboard_purges_fanout_and_replay_and_refuses_direct_sends() {
+    let root = std::env::temp_dir().join(format!(
+        "boundless-clipboard-toggle-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let state =
+        AppState::load_or_create_with_paths(root.join("config.json"), root.join("security"))
+            .unwrap();
+    let (code, _) = state.create_pairing_code(120).await;
+    let peer = state
+        .join_peer(code, "127.0.0.1:15100".into(), Some("peer".into()))
+        .await
+        .unwrap();
+    state.set_peer_connected(&peer, true).await.unwrap();
+    state
+        .queue_local_clipboard_image_for_connected_peers(minimal_bmp_payload(7))
+        .await
+        .unwrap();
+    state.set_peer_connected(&peer, false).await.unwrap();
+    state
+        .set_feature("share_clipboard".into(), false)
+        .await
+        .unwrap();
+    assert_eq!(state.outgoing_bulk_queue_len(&peer).await, 0);
+    assert!(
+        state
+            .queue_clipboard_text(&peer, "disabled".into())
+            .await
+            .is_err()
+    );
+    assert!(
+        state
+            .queue_clipboard_image(&peer, minimal_bmp_payload(8))
+            .await
+            .is_err()
+    );
+    assert!(
+        !state
+            .queue_local_clipboard_text_for_connected_peers("disabled".into())
+            .await
+            .unwrap()
+    );
+    state
+        .enqueue_remote_clipboard_text(&peer, "dropped".into())
+        .await
+        .unwrap();
+    assert!(state.dequeue_remote_clipboard_payload().await.is_none());
+    state
+        .set_feature("share_clipboard".into(), true)
+        .await
+        .unwrap();
+    state.set_peer_connected(&peer, true).await.unwrap();
+    assert!(state.drain_outgoing(&peer).await.is_empty());
+    assert!(
+        state
+            .queue_local_clipboard_image_for_connected_peers(minimal_bmp_payload(7))
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        state.drain_outgoing(&peer).await.as_slice(),
+        [OutboundPayload::ClipboardImage { .. }]
+    ));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn pending_image_queue_has_aggregate_byte_limit_and_keeps_newest_values() {
     let root = std::env::temp_dir().join(format!(
         "boundless-clipboard-byte-budget-{}",
