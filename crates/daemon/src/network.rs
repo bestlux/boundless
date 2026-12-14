@@ -1674,6 +1674,166 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn receive_silence_before_hello_is_not_extended_by_undecodable_frames() {
+        let (state, peer_id, root) = state_with_peer_for_queue_test().await;
+        let (stream, mut remote) = TransportFaultHarness::pair();
+        let session = tokio::spawn(run_authenticated_session(
+            state.clone(),
+            peer_id.clone(),
+            stream,
+            true,
+            None,
+        ));
+        remote
+            .read_until("local hello", |frame| {
+                matches!(frame, WireMessage::Hello { .. })
+            })
+            .await;
+        time::advance(Duration::from_secs(4)).await;
+        remote.inner.write_all(&[0, 0, 0, 1, 0xff]).await.unwrap();
+        time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            state
+                .transport_events()
+                .await
+                .iter()
+                .any(|event| event.kind == "transport_frame_rejected"
+                    && event.detail.contains("decode_failed"))
+        );
+        time::timeout(Duration::from_millis(2100), session)
+            .await
+            .expect("missing Hello cannot keep the claim")
+            .unwrap()
+            .unwrap();
+        assert!(!state.has_active_transport_session(&peer_id));
+        assert!(
+            state
+                .transport_events()
+                .await
+                .iter()
+                .any(|event| event.kind == "transport_session_timed_out"
+                    && event.detail.contains("negotiated=false"))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receive_silence_deadline_keeps_idle_heartbeat_only_session_alive() {
+        let (state, peer_id, root) = state_with_ordered_peer_for_queue_test("z-local", "a-peer");
+        let (stream, mut remote) = TransportFaultHarness::pair();
+        let session = tokio::spawn(run_authenticated_session(
+            state.clone(),
+            peer_id.clone(),
+            stream,
+            false,
+            None,
+        ));
+        remote.send_frame(remote_hello(&peer_id)).await;
+        remote
+            .read_until("hello ack", |frame| {
+                matches!(frame, WireMessage::HelloAck { accepted: true, .. })
+            })
+            .await;
+        for _ in 0..8 {
+            time::sleep(DEFAULT_TRANSPORT_TUNING.heartbeat_interval).await;
+            remote
+                .send_frame(WireMessage::Heartbeat {
+                    machine_id: peer_id.clone(),
+                    timestamp_unix_ms: 0, // Never use the remote clock for expiry.
+                })
+                .await;
+        }
+        assert!(state.get_peer(&peer_id).await.unwrap().connected);
+        assert!(state.has_active_transport_session(&peer_id));
+        remote.disconnect().await;
+        session.await.unwrap().unwrap();
+        assert!(
+            !state
+                .transport_events()
+                .await
+                .iter()
+                .any(|event| event.kind == "transport_session_timed_out")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receive_silence_releases_capture_and_queued_injection_despite_successful_writes() {
+        let (state, peer_id, root) = state_with_ordered_peer_for_queue_test("z-local", "a-peer");
+        let (stream, mut remote) = TransportFaultHarness::pair();
+        let session = tokio::spawn(run_authenticated_session(
+            state.clone(),
+            peer_id.clone(),
+            stream,
+            false,
+            None,
+        ));
+        remote.send_frame(remote_hello(&peer_id)).await;
+        remote
+            .read_until("hello ack", |frame| {
+                matches!(frame, WireMessage::HelloAck { accepted: true, .. })
+            })
+            .await;
+        assert!(state.claim_input_owner(&peer_id, false).await.unwrap());
+        state
+            .set_input_capture_target(Some(&peer_id))
+            .await
+            .unwrap();
+
+        // Ordinary input also proves liveness when a heartbeat was delayed.
+        time::advance(Duration::from_secs(4)).await;
+        remote
+            .send_frame(WireMessage::InputFrame {
+                machine_id: peer_id.clone(),
+                sequence: 1,
+                timestamp_unix_ms: Utc::now().timestamp_millis(),
+                events: vec![WireInputEvent::MouseMove { dx: 2, dy: 1 }],
+            })
+            .await;
+        time::timeout(Duration::from_millis(100), async {
+            while !state.has_pending_inject_input_frames().await {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("input accepted before silence");
+
+        time::advance(Duration::from_secs(5)).await;
+        state
+            .queue_input_events(&peer_id, vec![InputEvent::MouseMove { dx: 3, dy: 2 }])
+            .await
+            .unwrap();
+        remote
+            .read_until("still writable after two missed heartbeats", |frame| {
+                matches!(frame, WireMessage::InputFrame { .. })
+            })
+            .await;
+        assert!(state.get_peer(&peer_id).await.unwrap().connected);
+        assert!(state.input_capture_target().await.is_some());
+
+        // Leave the stream open. Neither a successful send nor a partial
+        // inbound header should buy the old connection another interval.
+        remote.inner.write_all(&[0, 0]).await.unwrap();
+        time::advance(Duration::from_millis(1050)).await;
+        time::timeout(Duration::from_millis(100), session)
+            .await
+            .expect("silent connection should relinquish ownership after six seconds")
+            .expect("session task")
+            .expect("normal session shutdown");
+        assert!(!state.has_active_transport_session(&peer_id));
+        assert!(!state.get_peer(&peer_id).await.unwrap().connected);
+        assert!(state.input_capture_target().await.is_none());
+        assert!(state.input_owner().await.is_none());
+        assert!(!state.has_pending_inject_input_frames().await);
+        assert!(
+            state.transport_events().await.iter().any(
+                |event| event.peer_id == peer_id && event.kind == "transport_session_timed_out"
+            )
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn reverse_initiated_session_flushes_input_queued_after_hello() {
         let (state, peer_id, root) = state_with_ordered_peer_for_queue_test("z-local", "a-peer");

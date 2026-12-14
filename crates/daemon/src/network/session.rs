@@ -33,6 +33,12 @@ use super::*;
 #[cfg(test)]
 mod clipboard_policy_tests;
 
+// A half-open TCP socket may accept writes long after the peer has moved on.
+// Allow three missed heartbeats, including while waiting for the first Hello.
+const RECEIVE_TIMEOUT: Duration = DEFAULT_TRANSPORT_TUNING
+    .heartbeat_interval
+    .saturating_mul(3);
+
 struct AuthenticatedSession {
     session_id: u64,
     peer_id: String,
@@ -112,6 +118,7 @@ enum SessionExitReason {
     ReconnectRequested,
     StateDropped,
     PeerClosed,
+    ReceiveTimeout,
     InvalidFrame,
     ProtocolRejected,
     Superseded,
@@ -132,6 +139,7 @@ enum StartupBulkState {
 struct SessionRuntime {
     observed_reconnect_generation: u64,
     remote_protocol: Option<ProtocolVersion>,
+    last_received_at: time::Instant,
     inbound_transfers: HashMap<String, InboundTransfer>,
     inbound_clipboard_image_transfers: HashMap<String, InboundClipboardImageTransfer>,
     inbound_clipboard_generation: u64,
@@ -146,6 +154,7 @@ impl SessionRuntime {
         Self {
             observed_reconnect_generation,
             remote_protocol: None,
+            last_received_at: time::Instant::now(),
             inbound_transfers: HashMap::new(),
             inbound_clipboard_image_transfers: HashMap::new(),
             inbound_clipboard_generation: 0,
@@ -158,6 +167,17 @@ impl SessionRuntime {
 
     fn startup_bulk_ready(&self) -> bool {
         self.startup_bulk_state == StartupBulkState::Ready
+    }
+
+    fn next_receive_deadline(&self, now: time::Instant, buffered: bool) -> Option<time::Instant> {
+        let deadline = self.last_received_at + RECEIVE_TIMEOUT;
+        if now < deadline {
+            return Some(deadline);
+        }
+        // The reader can have queued traffic while the writer was busy. Give
+        // it one bounded opportunity to decode, even if bad frames keep coming.
+        let drain_deadline = deadline + DEFAULT_TRANSPORT_TUNING.heartbeat_interval;
+        (buffered && now < drain_deadline).then_some(drain_deadline)
     }
 
     // A final chunk or End can arrive after sharing has been switched off and
@@ -370,6 +390,7 @@ impl SessionRuntime {
         session: &AuthenticatedSession,
         frame_payload: &[u8],
         read: Result<Option<usize>>,
+        received_at: time::Instant,
         writer: &mut W,
     ) -> Result<SessionBranchOutcome>
     where
@@ -419,6 +440,7 @@ impl SessionRuntime {
             }
         };
 
+        self.last_received_at = received_at;
         self.dispatch_inbound_message(state, session, message, writer)
             .await
     }
@@ -1468,6 +1490,7 @@ where
         let mut frame_reader = WireFrameReader::default();
         loop {
             let read = frame_reader.read_next(&mut reader).await;
+            let received_at = time::Instant::now();
             let terminal = !matches!(read, Ok(Some(_)));
             let budget = read_buffer_budget
                 .clone()
@@ -1475,7 +1498,11 @@ where
                 .await
                 .expect("session reader budget remains open");
             let payload = frame_reader.payload().to_vec();
-            if frames_tx.send((payload, read, budget)).await.is_err() {
+            if frames_tx
+                .send((payload, read, received_at, budget))
+                .await
+                .is_err()
+            {
                 break;
             }
             if terminal {
@@ -1491,6 +1518,9 @@ where
             send_message(&mut writer, &local_hello, &mut runtime.write_frame_buffer).await?;
             flush_transport_writer(&mut writer, "flush local hello").await?;
 
+            // Rearm only on expiry, keeping timer updates off the input path.
+            let receive_deadline = time::sleep_until(runtime.last_received_at + RECEIVE_TIMEOUT);
+            tokio::pin!(receive_deadline);
             loop {
                 let superseded = session_cancellation.notified();
                 tokio::pin!(superseded);
@@ -1502,6 +1532,28 @@ where
                     _ = &mut superseded => {
                         let _ = session_cancellation.take_pending();
                         break Ok(SessionExitReason::Superseded);
+                    }
+                    // Check between branches so expiry never cancels a queue drain.
+                    _ = &mut receive_deadline => {
+                        let Some(deadline) = runtime.next_receive_deadline(
+                            time::Instant::now(), !frames_rx.is_empty(),
+                        ) else {
+                            state.record_transport_event(TransportEventRecord {
+                                timestamp: Utc::now(),
+                                direction: transport_session_direction(is_outbound).to_string(),
+                                kind: "transport_session_timed_out".to_string(),
+                                peer_id: session.peer_id.clone(),
+                                detail: format!(
+                                    "reason=receive_silence idle_ms={} timeout_ms={} negotiated={}",
+                                    runtime.last_received_at.elapsed().as_millis(),
+                                    RECEIVE_TIMEOUT.as_millis(),
+                                    runtime.remote_protocol.is_some(),
+                                ),
+                                size_bytes: 0,
+                            });
+                            break Ok(SessionExitReason::ReceiveTimeout);
+                        };
+                        receive_deadline.as_mut().reset(deadline);
                     }
                     _ = heartbeat_interval.tick() => {
                         if let SessionBranchOutcome::Exit(exit_reason) = runtime
@@ -1540,7 +1592,7 @@ where
                         }
                     }
                     frame = frames_rx.recv() => {
-                        let Some((payload, read, _budget)) = frame else {
+                        let Some((payload, read, received_at, _budget)) = frame else {
                             break Ok(SessionExitReason::PeerClosed);
                         };
                         if let SessionBranchOutcome::Exit(exit_reason) = runtime
@@ -1549,6 +1601,7 @@ where
                                 &session,
                                 &payload,
                                 read,
+                                received_at,
                                 &mut writer,
                             )
                             .await?
@@ -1763,4 +1816,14 @@ async fn record_transport_frame_rejected(
         detail,
         size_bytes,
     });
+}
+
+#[test]
+fn receive_silence_buffered_frames_have_only_one_drain_interval() {
+    let runtime = SessionRuntime::new(0, Vec::new());
+    let deadline = runtime.last_received_at + RECEIVE_TIMEOUT;
+    let limit = deadline + DEFAULT_TRANSPORT_TUNING.heartbeat_interval;
+    assert_eq!(runtime.next_receive_deadline(deadline, false), None);
+    assert_eq!(runtime.next_receive_deadline(deadline, true), Some(limit));
+    assert_eq!(runtime.next_receive_deadline(limit, true), None);
 }

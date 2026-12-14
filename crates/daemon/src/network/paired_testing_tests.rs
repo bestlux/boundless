@@ -74,11 +74,11 @@ impl Drop for Fixture {
     }
 }
 
-async fn start_pair(
+async fn open_tls_pair(
     a: &Fixture,
     b: &Fixture,
     b_id: &str,
-) -> (JoinHandle<Result<()>>, JoinHandle<Result<()>>) {
+) -> (tokio_rustls::TlsStream<TcpStream>, JoinHandle<Result<()>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let server_state = b.state.clone();
@@ -87,6 +87,15 @@ async fn start_pair(
         session::handle_incoming_connection(server_state, socket, None).await
     });
     let stream = connect_fixture(&a.state, b_id, &address).await.unwrap();
+    (stream, server)
+}
+
+async fn start_pair(
+    a: &Fixture,
+    b: &Fixture,
+    b_id: &str,
+) -> (JoinHandle<Result<()>>, JoinHandle<Result<()>>) {
+    let (stream, server) = open_tls_pair(a, b, b_id).await;
     let client_state = a.state.clone();
     let peer_id = b_id.to_owned();
     let client = tokio::spawn(async move {
@@ -416,6 +425,70 @@ async fn paired_testing_real_tls_enforces_request_budget_and_lease_expiry() {
     server.abort();
     let _ = client.await;
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn paired_testing_silent_preferred_tls_session_expires_and_reconnects() {
+    let a_id = "10000000-0000-0000-0000-000000000001";
+    let b_id = "20000000-0000-0000-0000-000000000002";
+    let a = Fixture::new(a_id, b_id);
+    let b = Fixture::new(b_id, a_id);
+    a.trust(&b, b_id);
+    b.trust(&a, a_id);
+
+    // A < B makes A -> B preferred. Keep A's socket open without a heartbeat task.
+    let (mut silent, old_server) = open_tls_pair(&a, &b, b_id).await;
+    let hello = WireMessage::Hello {
+        machine_id: a_id.into(),
+        display_name: "silent fixture".into(),
+        protocol: PROTOCOL_CURRENT,
+        capability_count: core_protocol::default_capabilities().len(),
+    };
+    let mut frame = Vec::new();
+    encode_frame_to_vec(&hello, &mut frame).unwrap();
+    silent.write_all(&frame).await.unwrap();
+    silent.flush().await.unwrap();
+    time::timeout(Duration::from_secs(5), async {
+        while !b.state.get_peer(a_id).await.unwrap().connected {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("inbound TLS/Hello session established");
+
+    // Advance only the silent interval so real socket negotiation runs in real time.
+    time::pause();
+    time::advance(Duration::from_millis(6100)).await;
+    time::timeout(Duration::from_millis(100), old_server)
+        .await
+        .expect("silent preferred session should expire without TCP EOF")
+        .unwrap()
+        .unwrap();
+    time::resume();
+    assert!(!b.state.has_active_transport_session(a_id));
+    assert!(!b.state.get_peer(a_id).await.unwrap().connected);
+
+    let (client, server) = start_pair(&a, &b, b_id).await;
+    b.state
+        .set_paired_test_consent(a_id.into(), 60)
+        .await
+        .unwrap();
+    let report = a
+        .state
+        .run_paired_test(PairedTestOptions {
+            samples: 1,
+            payload_bytes: 1,
+            ..options(b_id)
+        })
+        .await
+        .unwrap();
+    assert!(report.passed, "same-direction reconnect must carry probes");
+    assert_eq!(report.evidence_category, Some(EvidenceCategory::Loopback));
+    drop(silent);
+    for handle in [client, server] {
+        handle.abort();
+        let _ = handle.await;
+    }
 }
 
 #[tokio::test]
