@@ -1,5 +1,57 @@
 # Changelog
 
+## [5.2.5](https://github.com/bestlux/boundless/compare/v5.2.4...v5.2.5) (2026-12-14)
+
+
+### Features
+
+* **input:** persist scoped administrator-app control ([1da5c08](https://github.com/bestlux/boundless/commit/1da5c08bd973f113519d20c1f22e6f28a36a77ff))
+* integrate Explorer file clipboard and cross-PC drag workflows ([756fec6](https://github.com/bestlux/boundless/commit/756fec6dc60e23b23379c9b58dc626ddb2784071))
+* **protocol:** require matching desktop workflow peers ([908766c](https://github.com/bestlux/boundless/commit/908766cfe76984213c5d712a3674b4b0bbbea799))
+* **tray:** warn when Mouse Without Borders is running ([76d4876](https://github.com/bestlux/boundless/commit/76d4876d24e43ee11ac9067e3a12bab38bcfba77))
+* **windows:** add bounded native shell drag broker ([3658a6d](https://github.com/bestlux/boundless/commit/3658a6d7f120c455d704fd09bb05a05250bc8fd7))
+
+
+### Bug Fixes
+
+* **clipboard:** preserve file intent through delayed observations and RPCs ([9d253f8](https://github.com/bestlux/boundless/commit/9d253f89ded664cdbdb0349d5de987bee344fd8a))
+* **clipboard:** reconcile native publication across newer file copies ([c9c3ba1](https://github.com/bestlux/boundless/commit/c9c3ba148286e8278637f5497414019cb8607e95))
+* **clipboard:** revoke pending copies and wake desktop brokers ([d7cc8b5](https://github.com/bestlux/boundless/commit/d7cc8b5b8a5077bf7377b42d2d60000c2098d1ca))
+* **clipboard:** share bounded PNG images with native bitmap fallbacks ([4c95090](https://github.com/bestlux/boundless/commit/4c95090894300f100d5d8bacdb579bebec5cff63))
+* **drag:** keep received drags in temporary storage ([de2ae9e](https://github.com/bestlux/boundless/commit/de2ae9e8b0aa8eabf171270e9cdfe1fb1b199bb6))
+* **drag:** report confirmed native completion ([938c807](https://github.com/bestlux/boundless/commit/938c807c88c4b9fb5f390394b622172d236fbdca))
+* **input:** keep active peers awake and acknowledge power assertions ([7925d7e](https://github.com/bestlux/boundless/commit/7925d7ec91595e33a113fc8772445b14baf622b3))
+* **input:** keep elevated controller timers inside their runtime ([070485c](https://github.com/bestlux/boundless/commit/070485cc4a8f29dfa24f7c20d42d85bfa961350e))
+* **input:** preserve frame order when the injector yields ([b524a94](https://github.com/bestlux/boundless/commit/b524a9461336cf9894e3c1923be21f88e402bf24))
+* **input:** preserve hook escape when raw input is silent ([9aa931d](https://github.com/bestlux/boundless/commit/9aa931daa6d6a087422e58d4fd9b00e4d1e00b3d))
+* **input:** recover broker state after reset and honor retry deadlines ([2f9a94d](https://github.com/bestlux/boundless/commit/2f9a94d7a2ed0cbf3f0dd1dda0249d3bbbf518f3))
+* **input:** restore sharing through acknowledged local resume ([a206a34](https://github.com/bestlux/boundless/commit/a206a346cb6fc0b0f200fa2a6dc6fbffe02a81a0))
+* **installer:** launch inspectable hash-verified workers ([4ad7d53](https://github.com/bestlux/boundless/commit/4ad7d530614b2e77ee38c1b8e6af3af9c1127ee1))
+* **installer:** remove administrator consent through Windows Installer ([8d45278](https://github.com/bestlux/boundless/commit/8d4527888d7da9736df64e6151e211dd434e9705))
+* recover silent sessions and wake clipboard brokers ([#163](https://github.com/bestlux/boundless/issues/163)) ([2a6dca8](https://github.com/bestlux/boundless/commit/2a6dca83877c50bc29884bddc37268e0947ff85d))
+* **release:** bound changelog history at the last published preview ([32038ef](https://github.com/bestlux/boundless/commit/32038efa99c17ff158e7abca612107da09a67bac))
+* **transport:** release silent peer sessions after missed heartbeats ([f79be77](https://github.com/bestlux/boundless/commit/f79be77c795172ef7c0f6da64b3a5f16c9984188))
+* **tray:** explain input recovery after helper exit ([69c4fa9](https://github.com/bestlux/boundless/commit/69c4fa9c0db7c60be0fba6a612eef9becfa6035d))
+* **windows:** allow sibling saves during private drag staging ([c5f8f8a](https://github.com/bestlux/boundless/commit/c5f8f8a17c310a3adc7cf28b5a61f58bf2e7accc))
+* **windows:** apply bounded display leases in the desktop session ([ce42868](https://github.com/bestlux/boundless/commit/ce4286821e47f7b9e9d336b788fce30c189c7795))
+* **windows:** close clipboard and drag lifecycle review gaps ([e2cc642](https://github.com/bestlux/boundless/commit/e2cc64203ef044db1b29be0f4118e627f92e5756))
+* **windows:** distinguish drag helpers in installation checks ([867a9eb](https://github.com/bestlux/boundless/commit/867a9eba78459512ee649854428fac93de7f7b2e))
+* **windows:** keep native drag coordinates consistent across monitors ([0a752bc](https://github.com/bestlux/boundless/commit/0a752bc86f7fff314630885e4509fcad57345cd5))
+* **windows:** own temporary drag staging through native completion ([f512f33](https://github.com/bestlux/boundless/commit/f512f33e68b8e487d69dd1b7fb7f8b699f0c0bca))
+* **windows:** track native drag targets from the actual pointer ([2728a8a](https://github.com/bestlux/boundless/commit/2728a8a91eab6b5454903151ccc397b1196cdc07))
+* **windows:** wake native drag startup before awaiting remote input ([a340c4a](https://github.com/bestlux/boundless/commit/a340c4aa3c0d62e7984e4b8f3e82909e2181b850))
+
+
+### Performance Improvements
+
+* **input:** adopt the 5.2.4 receiver-wake baseline ([e2680be](https://github.com/bestlux/boundless/commit/e2680be310c234fde6d3f003359318453150aaed))
+* **input:** wake the Windows receiver when peer input arrives ([562f91e](https://github.com/bestlux/boundless/commit/562f91eab8a4ef96471995cf94c61592ade400c8))
+
+
+### Miscellaneous Chores
+
+* **release:** target 5.2.5 ([75a6f60](https://github.com/bestlux/boundless/commit/75a6f601bdf87bff862121f7578481d030d9014f))
+
 ## [5.2.4] - Private receiver-wake test (2026-11-30)
 
 Packages receiver-wake prototype 562f91eab8a4ef96471995cf94c61592ade400c8 for a two-PC Windows comparison. The receiving tray wakes when peer input is queued. The regular input exchange still controls delivery, acknowledgments and recovery.
